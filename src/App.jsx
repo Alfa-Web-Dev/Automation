@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { brands } from './data/placeholder.js';
+import { useEffect, useState } from 'react';
+import useBrands from './useBrands.js';
 import Dashboard from './screens/Dashboard.jsx';
 import Brands from './screens/Brands.jsx';
 import Approvals from './screens/Approvals.jsx';
@@ -15,14 +15,38 @@ const TABS = [
   { id: 'more', label: 'More', icon: 'more' },
 ];
 
+const LAST_BRAND_KEY = 'brandpilot.selectedBrand';
+
+function readLastBrand() {
+  try {
+    return localStorage.getItem(LAST_BRAND_KEY) || 'all';
+  } catch {
+    return 'all';
+  }
+}
+
 export default function App() {
   const [tab, setTab] = useState('dashboard');
+  const { brands, loaded, save, remove } = useBrands();
   // 'all' shows every brand. Otherwise one brand id: screens only show that brand's data.
-  const [brandId, setBrandId] = useState('all');
+  const [brandId, setBrandId] = useState(readLastBrand);
+
+  // If the selected brand was deleted, fall back to all brands.
+  useEffect(() => {
+    if (loaded && brandId !== 'all' && !brands.some((b) => b.id === brandId)) setBrandId('all');
+  }, [loaded, brands, brandId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAST_BRAND_KEY, brandId);
+    } catch {
+      /* storage blocked: the choice just is not remembered */
+    }
+  }, [brandId]);
 
   const screens = {
-    dashboard: <Dashboard brandId={brandId} />,
-    brands: <Brands />,
+    dashboard: <Dashboard brands={brands} loaded={loaded} brandId={brandId} onAddBrand={() => setTab('brands')} />,
+    brands: <Brands brands={brands} loaded={loaded} save={save} remove={remove} />,
     approvals: <Approvals brandId={brandId} />,
     calendar: <Calendar brandId={brandId} />,
     more: <More />,

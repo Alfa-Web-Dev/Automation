@@ -1,27 +1,44 @@
-import { approvals, scheduled, failures, brands } from '../data/placeholder.js';
+import Avatar from '../components/Avatar.jsx';
 
-const inBrand = (brandId) => (item) => brandId === 'all' || item.brandId === brandId;
-
-export default function Dashboard({ brandId }) {
-  const pending = approvals
-    .filter(inBrand(brandId))
-    .filter((a) => a.platforms.some((p) => p.status === 'pending')).length;
-  const scheduledCount = scheduled.filter(inBrand(brandId)).length;
-  const failed = failures.filter(inBrand(brandId)).length;
-  const brandName = brandId === 'all' ? 'All brands' : brands.find((b) => b.id === brandId)?.name;
+export default function Dashboard({ brands, loaded, brandId, onAddBrand }) {
+  const shown = brandId === 'all' ? brands : brands.filter((b) => b.id === brandId);
+  const title = brandId === 'all' ? 'All brands' : shown[0]?.name || '';
 
   return (
     <>
       <h1>Dashboard</h1>
-      <p className="sub">{brandName}</p>
-      <div className="banner">Sample data only. Real brands and posts arrive in the next phases.</div>
+      <p className="sub">{title}</p>
+
+      {loaded && brands.length === 0 && (
+        <div className="card empty-card">
+          <div className="title">Welcome to BrandPilot</div>
+          <div className="meta">Start by adding the first website you want to promote.</div>
+          <button className="btn" onClick={onAddBrand}>Add your first brand</button>
+        </div>
+      )}
 
       <div className="grid">
-        <div className="card stat"><div className="n">{pending}</div><div className="l">Awaiting approval</div></div>
-        <div className="card stat"><div className="n">{scheduledCount}</div><div className="l">Scheduled</div></div>
-        <div className="card stat"><div className="n">{failed}</div><div className="l">Failed</div></div>
+        <div className="card stat"><div className="n">0</div><div className="l">Awaiting approval</div></div>
+        <div className="card stat"><div className="n">0</div><div className="l">Scheduled</div></div>
+        <div className="card stat"><div className="n">0</div><div className="l">Failed</div></div>
         <div className="card stat"><div className="n">0</div><div className="l">Published</div></div>
       </div>
+
+      {shown.length > 0 && (
+        <>
+          <div className="section">{shown.length === 1 ? 'Brand' : 'Brands'}</div>
+          {shown.map((b) => (
+            <div className="card brand-card" key={b.id}>
+              <Avatar brand={b} />
+              <div className="grow">
+                <div className="title">{b.name}</div>
+                <div className="meta">{b.niche || b.url.replace(/^https?:\/\//, '')}</div>
+              </div>
+              <span className={'chip ' + (b.status === 'paused' ? 'pending' : 'approved')}>{b.status === 'paused' ? 'Paused' : 'Active'}</span>
+            </div>
+          ))}
+        </>
+      )}
 
       <div className="section">Free usage</div>
       <div className="card">
