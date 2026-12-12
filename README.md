@@ -1,0 +1,28 @@
+# BrandPilot
+
+One dashboard for all your brands, with approval-first marketing automation.
+
+Planning document: see the BrandPilot architecture and roadmap doc shared in the Claude session.
+
+## Rules this project follows
+
+- Zero budget: free services and free tiers only. No automatic paid fallback.
+- Nothing is published until you approve it, per platform.
+- Every record belongs to one brand and never mixes with another brand's data.
+- The app holds no secrets. API keys and tokens live only on the server side.
+
+## Status
+
+Phase 1 (foundation): app shell with sample data, and an APK built by GitHub Actions.
+
+## Run on your PC
+
+1. Install Node.js LTS.
+2. In this folder run `npm install`, then `npm run dev`.
+3. Open the address it prints.
+
+## Get the Android APK
+
+1. Open the **Actions** tab on GitHub and click the latest **Build Android APK** run.
+2. Scroll to **Artifacts** and download `brandpilot-debug-apk`.
+3. Unzip it, copy `app-debug.apk` to your phone and open it. Allow "Install unknown apps" if asked.
