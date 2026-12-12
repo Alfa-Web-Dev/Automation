@@ -1,7 +1,7 @@
 name: Build Android APK
 
 on:
-  push:
+  # APK is on hold while we focus on the PWA. Run it by hand from the Actions tab.
   workflow_dispatch:
 
 jobs:
