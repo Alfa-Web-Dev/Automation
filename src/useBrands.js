@@ -4,24 +4,33 @@ import { listBrands, saveBrand, deleteBrand } from './data/brandRepo.js';
 export default function useBrands() {
   const [brands, setBrands] = useState([]);
   const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState('');
+
+  const reload = useCallback(async () => {
+    try {
+      setBrands(await listBrands());
+      setError('');
+    } catch (e) {
+      setError(e.message || 'Could not load brands.');
+    } finally {
+      setLoaded(true);
+    }
+  }, []);
 
   useEffect(() => {
-    listBrands().then((b) => {
-      setBrands(b);
-      setLoaded(true);
-    });
-  }, []);
+    reload();
+  }, [reload]);
 
   const save = useCallback(async (input) => {
     const brand = await saveBrand(input);
-    setBrands(await listBrands());
+    await reload();
     return brand;
-  }, []);
+  }, [reload]);
 
   const remove = useCallback(async (id) => {
     await deleteBrand(id);
-    setBrands(await listBrands());
-  }, []);
+    await reload();
+  }, [reload]);
 
-  return { brands, loaded, save, remove };
+  return { brands, loaded, error, reload, save, remove };
 }

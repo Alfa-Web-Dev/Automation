@@ -1,9 +1,20 @@
 import { useState } from 'react';
 import { moreItems } from '../data/placeholder.js';
+import Library from './Library.jsx';
+import Settings from './Settings.jsx';
 
-export default function More() {
+export default function More({ brands, brandId, reloadBrands }) {
   const [openId, setOpenId] = useState(null);
   const open = moreItems.find((m) => m.id === openId);
+
+  if (open && (open.id === 'library' || open.id === 'settings')) {
+    return (
+      <>
+        <button className="back" onClick={() => setOpenId(null)}>Back</button>
+        {open.id === 'library' ? <Library brands={brands} brandId={brandId} /> : <Settings brands={brands} reloadBrands={reloadBrands} />}
+      </>
+    );
+  }
 
   if (open) {
     return (

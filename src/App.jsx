@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { cloudEnabled, getSession, onAuthChange } from './auth.js';
+import SignIn from './screens/SignIn.jsx';
 import useBrands from './useBrands.js';
 import Dashboard from './screens/Dashboard.jsx';
 import Brands from './screens/Brands.jsx';
@@ -25,9 +27,17 @@ function readLastBrand() {
   }
 }
 
+// With Google configured, nothing shows until you are signed in.
 export default function App() {
+  const [session, setSession] = useState(getSession);
+  useEffect(() => onAuthChange(() => setSession(getSession())), []);
+  if (cloudEnabled() && !session) return <SignIn />;
+  return <Main />;
+}
+
+function Main() {
   const [tab, setTab] = useState('dashboard');
-  const { brands, loaded, save, remove } = useBrands();
+  const { brands, loaded, error, reload, save, remove } = useBrands();
   // 'all' shows every brand. Otherwise one brand id: screens only show that brand's data.
   const [brandId, setBrandId] = useState(readLastBrand);
 
@@ -49,7 +59,7 @@ export default function App() {
     brands: <Brands brands={brands} loaded={loaded} save={save} remove={remove} />,
     approvals: <Approvals brandId={brandId} />,
     calendar: <Calendar brandId={brandId} />,
-    more: <More />,
+    more: <More brands={brands} brandId={brandId} reloadBrands={reload} />,
   };
 
   return (
@@ -71,7 +81,14 @@ export default function App() {
         </div>
       </header>
 
-      <main className="content">{screens[tab]}</main>
+      <main className="content">
+        {error && (
+          <div className="error-box">
+            {error} <button className="linkbtn" onClick={reload}>Try again</button>
+          </div>
+        )}
+        {screens[tab]}
+      </main>
 
       <nav className="tabs" aria-label="Main">
         {TABS.map((t) => (
