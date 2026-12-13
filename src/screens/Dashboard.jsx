@@ -1,7 +1,16 @@
 import Avatar from '../components/Avatar.jsx';
+import { useEffect, useState } from 'react';
 import QuotaCard from '../components/QuotaCard.jsx';
+import { listDrafts } from '../data/draftRepo.js';
 
 export default function Dashboard({ brands, loaded, brandId, refresh, onAddBrand }) {
+  const [drafts, setDrafts] = useState([]);
+  useEffect(() => {
+    listDrafts(brandId).then(setDrafts).catch(() => setDrafts([]));
+  }, [brandId, refresh]);
+  const ready = drafts.filter((d) => d.status === 'ready');
+  const awaiting = ready.filter((d) => d.approval === 'pending').length;
+  const approved = ready.filter((d) => d.approval === 'approved').length;
   const shown = brandId === 'all' ? brands : brands.filter((b) => b.id === brandId);
   const title = brandId === 'all' ? 'All brands' : shown[0]?.name || '';
 
@@ -19,8 +28,8 @@ export default function Dashboard({ brands, loaded, brandId, refresh, onAddBrand
       )}
 
       <div className="grid">
-        <div className="card stat"><div className="n">0</div><div className="l">Awaiting approval</div></div>
-        <div className="card stat"><div className="n">0</div><div className="l">Scheduled</div></div>
+        <div className="card stat"><div className="n">{awaiting}</div><div className="l">Awaiting approval</div></div>
+        <div className="card stat"><div className="n">{approved}</div><div className="l">Approved</div></div>
         <div className="card stat"><div className="n">0</div><div className="l">Failed</div></div>
         <div className="card stat"><div className="n">0</div><div className="l">Published</div></div>
       </div>

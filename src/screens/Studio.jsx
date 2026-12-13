@@ -4,6 +4,7 @@ import { cloudEnabled } from '../auth.js';
 import { cloudContent } from '../data/cloudRepo.js';
 import { PLATFORMS, PLATFORM_IDS } from '../data/platforms.js';
 import QuotaCard from '../components/QuotaCard.jsx';
+import DraftEditor from '../components/DraftEditor.jsx';
 
 export default function Studio({ brands, brandId }) {
   const cloud = cloudEnabled();
@@ -123,7 +124,6 @@ export default function Studio({ brands, brandId }) {
 function DraftCard({ draft: d, brandName, cloud, onChanged }) {
   const lim = PLATFORMS[d.platform];
   const [editing, setEditing] = useState(false);
-  const [v, setV] = useState({ title: d.title, caption: d.caption, hashtags: d.hashtags.join(' '), notes: d.notes || '' });
   const [problem, setProblem] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -158,7 +158,7 @@ function DraftCard({ draft: d, brandName, cloud, onChanged }) {
           {d.status === 'queued' && <span className="chip pending">Waiting for free quota</span>}
           {d.status === 'failed' && <span className="chip rejected">Failed</span>}
           {d.status === 'ready' && <span className="chip">{d.source === 'template' ? 'Template draft' : 'AI draft'}</span>}
-          {d.status === 'ready' && <span className="chip pending">Pending approval</span>}
+          {d.status === 'ready' && <span className={'chip ' + (d.approval === 'approved' ? 'approved' : d.approval === 'rejected' ? 'rejected' : 'pending')}>{d.approval === 'approved' ? 'Approved' : d.approval === 'rejected' ? 'Rejected' : 'Pending approval'}</span>}
         </span>
       </div>
       <div className="meta">{brandName} · {d.topic}</div>
@@ -178,7 +178,7 @@ function DraftCard({ draft: d, brandName, cloud, onChanged }) {
           {d.hashtags.length > 0 && <div className="meta tags">{d.hashtags.join(' ')}</div>}
           {d.notes && <div className="meta notes">{d.notes}</div>}
           <div className="actions inline">
-            <button className="btn secondary small" onClick={() => { setV({ title: d.title, caption: d.caption, hashtags: d.hashtags.join(' '), notes: d.notes || '' }); setEditing(true); }}>Edit</button>
+            <button className="btn secondary small" onClick={() => setEditing(true)}>Edit</button>
             <button className="btn secondary small" onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
             <button className="btn danger small" onClick={() => window.confirm('Delete this draft?') && run(() => removeDraft(d.id))}>Delete</button>
           </div>
@@ -186,19 +186,11 @@ function DraftCard({ draft: d, brandName, cloud, onChanged }) {
       )}
 
       {d.status === 'ready' && editing && (
-        <form onSubmit={async (e) => { e.preventDefault(); if (await run(() => updateDraft(d, v))) setEditing(false); }}>
-          {lim.title > 0 && (
-            <label className="field"><span>Title ({v.title.length}/{lim.title})</span><input value={v.title} onChange={(e) => setV({ ...v, title: e.target.value })} /></label>
-          )}
-          <label className="field"><span>{lim.captionLabel} ({v.caption.length}/{lim.caption})</span><textarea rows={6} value={v.caption} onChange={(e) => setV({ ...v, caption: e.target.value })} /></label>
-          <label className="field"><span>Hashtags (up to {lim.hashtags})</span><input value={v.hashtags} onChange={(e) => setV({ ...v, hashtags: e.target.value })} /></label>
-          <label className="field"><span>Notes for you (not published)</span><textarea rows={3} value={v.notes} onChange={(e) => setV({ ...v, notes: e.target.value })} /></label>
-          <div className="actions inline">
-            <button className="btn small" type="submit">Save</button>
-            <button className="btn ghost small" type="button" onClick={() => { setEditing(false); setProblem(''); }}>Cancel</button>
-          </div>
-          <div className="meta">Saving an edit means the post must be approved again.</div>
-        </form>
+        <DraftEditor
+          draft={d}
+          onSave={async (v) => { await updateDraft(d, v); await onChanged(); setEditing(false); }}
+          onCancel={() => setEditing(false)}
+        />
       )}
       {problem && <div className="error-box">{problem}</div>}
     </div>

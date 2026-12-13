@@ -19,4 +19,5 @@ export const cloudAi = {
   update: (id, v) => callApi('drafts.update', { id, ...v }),
   remove: (id) => callApi('drafts.delete', { id }),
   retry: (p) => callApi('ai.retry', p),
+  approve: (p) => callApi('approvals.set', p),
 };

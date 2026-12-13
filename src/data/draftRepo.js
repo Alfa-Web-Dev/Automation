@@ -26,3 +26,9 @@ export function updateDraft(draft, v) {
 export const removeDraft = (id) => (cloudEnabled() ? cloudAi.remove(id) : local.removeDraft(id));
 export const retryDrafts = (p) => cloudAi.retry(p);
 export const getQuota = () => (cloudEnabled() ? cloudAi.quota() : Promise.resolve(null));
+
+// decision: 'approved' | 'rejected' | 'pending'. Only this function can approve a post.
+export const setApproval = (draft, brand, { decision, note, scheduledFor }) =>
+  cloudEnabled()
+    ? cloudAi.approve({ id: draft.id, decision, note, scheduledFor: scheduledFor || undefined })
+    : local.setApproval(draft.id, { decision, note, scheduledFor }, brand);

@@ -20,13 +20,13 @@ const CONFIG = {
   AI_DAILY_LIMIT: 40, // keep this BELOW the daily limit that Google AI Studio shows for your model
 };
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const LIMITS = { name: 60, description: 500, logo: 45000 }; // a Sheets cell holds at most 50,000 characters
 const SCAN_BUDGET_MS = 240000; // stop scanning after 4 minutes; Apps Script stops at 6
 
 const TABLES = {
   brands: ['id', 'name', 'url', 'niche', 'audience', 'description', 'logo', 'status', 'drive_folder_id', 'created_at', 'updated_at'],
-  drafts: ['id', 'request_id', 'brand_id', 'item_id', 'topic', 'platform', 'title', 'caption', 'hashtags', 'notes', 'status', 'approval_status', 'source', 'error', 'created_at', 'updated_at'],
+  drafts: ['id', 'request_id', 'brand_id', 'item_id', 'topic', 'platform', 'title', 'caption', 'hashtags', 'notes', 'status', 'approval_status', 'source', 'error', 'created_at', 'updated_at', 'decided_at', 'review_note', 'scheduled_for', 'approved_hash'],
   quota_usage: ['id', 'period', 'used', 'updated_at'],
   content_items: ['id', 'brand_id', 'drive_file_id', 'name', 'mime_type', 'kind', 'size_bytes', 'process_status', 'created_at', 'updated_at', 'note'],
 };
@@ -174,6 +174,8 @@ function route_(action, p, email) {
       return withLock_(function () { return generateDrafts_(p); });
     case 'ai.retry':
       return withLock_(function () { return retryDraft_(p); });
+    case 'approvals.set':
+      return withLock_(function () { return setApproval_(p); });
     case 'drafts.list':
       return listDrafts_(p);
     case 'drafts.update':
@@ -410,6 +412,7 @@ function publicDraft_(r) {
     id: r.id, requestId: r.request_id, brandId: r.brand_id, itemId: r.item_id, topic: r.topic, platform: r.platform,
     title: r.title, caption: r.caption, hashtags: r.hashtags ? r.hashtags.split(/\s+/).filter(Boolean) : [], notes: r.notes,
     status: r.status, approval: r.approval_status, source: r.source, error: r.error, createdAt: r.created_at, updatedAt: r.updated_at,
+    decidedAt: r.decided_at, reviewNote: r.review_note, scheduledFor: r.scheduled_for,
   };
 }
 
@@ -645,6 +648,10 @@ function updateDraft_(p) {
   d.hashtags = cleanTags_(p.hashtags, limits.hashtags).join(' ');
   d.notes = cleanText_(p.notes, 2000);
   d.approval_status = 'pending'; // an edited post must be approved again
+  d.decided_at = '';
+  d.review_note = '';
+  d.scheduled_for = '';
+  d.approved_hash = '';
   d.updated_at = new Date().toISOString();
   updateRow_('drafts', d);
   return publicDraft_(d);
@@ -654,6 +661,60 @@ function deleteDraft_(p) {
   if (!readAll_('drafts').some(function (r) { return r.id === p.id; })) throw err_('not_found', 'That draft no longer exists.');
   deleteRows_('drafts', function (r) { return r.id === p.id; });
   return { deleted: p.id };
+}
+
+/* ---------- approval center ---------- */
+// The ONLY way a draft becomes approved. AI code never sets this. The publisher (a later phase)
+// must publish only drafts that are approved AND whose content still matches approved_hash.
+
+function contentHash_(d) {
+  const text = [d.platform, d.title, d.caption, d.hashtags].join('\u0001');
+  return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text));
+}
+
+// Same limits the editor uses; checked again at approval time.
+function draftProblem_(d) {
+  const lim = PLATFORMS[d.platform];
+  if (!lim) return 'Unknown platform.';
+  if (lim.title && !String(d.title).trim()) return 'The title is empty.';
+  if (lim.title && String(d.title).length > lim.title) return 'The title is too long.';
+  if (!String(d.caption).trim()) return 'The text is empty.';
+  if (String(d.caption).length > lim.caption) return 'The text is too long for ' + d.platform + '.';
+  return '';
+}
+
+function setApproval_(p) {
+  const d = readAll_('drafts').filter(function (r) { return r.id === p.id; })[0];
+  if (!d) throw err_('not_found', 'That draft no longer exists.');
+  const decision = String(p.decision || '');
+  if (['approved', 'rejected', 'pending'].indexOf(decision) === -1) throw err_('invalid', 'Unknown decision.');
+  if (d.status !== 'ready') throw err_('invalid', 'Only finished drafts can be reviewed.');
+
+  const now = new Date();
+  d.approval_status = decision;
+  d.decided_at = decision === 'pending' ? '' : now.toISOString();
+  d.review_note = decision === 'rejected' ? cleanText_(p.note, 300) : '';
+  d.scheduled_for = '';
+  d.approved_hash = '';
+
+  if (decision === 'approved') {
+    const brand = readAll_('brands').filter(function (b) { return b.id === d.brand_id; })[0];
+    if (!brand) throw err_('invalid', 'The brand no longer exists.');
+    if (brand.status === 'paused') throw err_('invalid', 'This brand is paused. Set it to active before approving posts.');
+    const problem = draftProblem_(d);
+    if (problem) throw err_('invalid', problem + ' Edit the draft first.');
+    if (p.scheduledFor) {
+      const t = new Date(p.scheduledFor);
+      if (isNaN(t.getTime())) throw err_('invalid', 'The publish time is not valid.');
+      if (t.getTime() < now.getTime() + 60000) throw err_('invalid', 'Pick a publish time in the future.');
+      if (t.getTime() > now.getTime() + 366 * 86400000) throw err_('invalid', 'Pick a publish time within the next year.');
+      d.scheduled_for = t.toISOString();
+    }
+    d.approved_hash = contentHash_(d);
+  }
+  d.updated_at = now.toISOString();
+  updateRow_('drafts', d);
+  return publicDraft_(d);
 }
 
 /* ---------- Google Sheets as a database ---------- */
