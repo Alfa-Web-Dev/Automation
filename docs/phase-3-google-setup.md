@@ -1,4 +1,4 @@
-# Phase 3: connect BrandPilot to Google
+# Connect BrandPilot to Google (Phases 3 and 4)
 
 This takes about 20 to 30 minutes on a PC, once. It costs nothing and needs no credit card.
 Google sometimes renames buttons, so match the meaning if a label differs slightly.
@@ -46,14 +46,28 @@ Use one Google account for all of Part B to D. A separate account just for Brand
    "Anyone" is safe here: every request must carry a Google sign-in for your email, and the program rejects everything else.
 7. Copy the **Web app URL**. It ends with `/exec`.
 
-## Part E: finish
+## Part E: the free AI key (for the AI Content Studio)
+
+You can do this now or later. Until it is done, the Studio makes simple template drafts without AI.
+
+1. Open https://aistudio.google.com and sign in. Click **Get API key**, then **Create API key**.
+2. Important: create it in a project **without billing**, and never turn billing on for it. The free tier has limits, and BrandPilot stops when they are reached. It never moves to a paid service by itself, but a project with billing could.
+3. Copy the key. This one IS a secret. Never paste it into the chat, the app or GitHub.
+4. In the Apps Script tab, click the gear icon (**Project Settings**). Under **Script properties** click **Add script property**. Name: `GEMINI_API_KEY`. Value: your key. Click **Save script properties**.
+5. At the top of the code, look at `AI_MODEL` and `AI_DAILY_LIMIT`:
+   - In AI Studio, check which model shows a free tier and what its daily request limit is. Keep `AI_MODEL` on a free model.
+   - Set `AI_DAILY_LIMIT` lower than the daily limit AI Studio shows for that model. Free limits change, so check now and then.
+6. Save the code, then redeploy: **Deploy**, **Manage deployments**, the pencil icon, **Version: New version**, **Deploy**.
+7. Privacy: on the free tier, Google may use the text you send to improve its products. Do not put private information in a brand description or a post idea.
+
+## Part F: finish
 
 Send these two values to Claude in the chat. Neither is secret:
 
 1. The Client ID.
 2. The Web app URL.
 
-Claude puts them into the app, publishes it, and you open the app and tap **Sign in with Google**.
+Claude puts them into the app, publishes it, and you open the app and tap **Sign in with Google**. Never send the Gemini key.
 
 ## Changing the program later
 
@@ -65,4 +79,7 @@ If Claude updates `backend/Code.gs`: paste the new code, keep your two values, c
 - **"This Google account is not allowed":** you signed in with a different account than the email you put in the code.
 - **"The backend is not configured yet":** the two values at the top of the code are still the placeholders, or you did not save and redeploy after changing them.
 - **"Run the setup function once":** Part D step 2 was skipped.
+- **"Add your free Gemini key":** Part E step 4 is missing, or the property name is not exactly `GEMINI_API_KEY`.
+- **"The AI service refused the request":** the key is wrong, or `AI_MODEL` is not available on your free tier.
+- **Drafts say "Waiting for free quota":** the daily limit was reached. They finish by themselves after the reset (midnight Pacific time).
 - **Files not found in the library:** new files are checked every 10 minutes. Tap **Scan now** to check immediately.

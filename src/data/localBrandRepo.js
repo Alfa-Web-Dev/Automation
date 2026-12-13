@@ -1,6 +1,8 @@
 // Local mode: brands saved in this device's browser storage.
 // Used until the Google backend is configured (see src/config.js).
 
+import { removeDraftsOfBrand } from './localDraftRepo.js';
+
 const KEY = 'brandpilot.brands.v1';
 
 function read() {
@@ -49,6 +51,7 @@ export async function saveBrand(input) {
 export async function deleteBrand(id) {
   const next = read().filter((b) => b.id !== id);
   if (!write(next)) throw new Error('Could not delete. Browser storage may be blocked.');
+  removeDraftsOfBrand(id); // a brand's drafts never outlive it
 }
 
 export async function exportBackup() {

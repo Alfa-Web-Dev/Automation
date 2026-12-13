@@ -1,6 +1,7 @@
 import Avatar from '../components/Avatar.jsx';
+import QuotaCard from '../components/QuotaCard.jsx';
 
-export default function Dashboard({ brands, loaded, brandId, onAddBrand }) {
+export default function Dashboard({ brands, loaded, brandId, refresh, onAddBrand }) {
   const shown = brandId === 'all' ? brands : brands.filter((b) => b.id === brandId);
   const title = brandId === 'all' ? 'All brands' : shown[0]?.name || '';
 
@@ -41,10 +42,7 @@ export default function Dashboard({ brands, loaded, brandId, onAddBrand }) {
       )}
 
       <div className="section">Free usage</div>
-      <div className="card">
-        <div className="row"><span className="title">AI free tier</span><span className="chip">Not connected</span></div>
-        <div className="meta">Usage counters appear once the AI Studio is connected (Phase 4). When a free limit is reached, work waits in a queue. Nothing switches to a paid service.</div>
-      </div>
+      <QuotaCard refresh={refresh} />
 
       <div className="section">System</div>
       <div className="card">

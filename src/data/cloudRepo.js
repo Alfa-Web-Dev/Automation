@@ -11,3 +11,12 @@ export const cloudContent = {
   scan: () => callApi('content.scan'),
   assign: (itemId, brandId) => callApi('content.assign', { itemId, brandId }),
 };
+
+export const cloudAi = {
+  quota: () => callApi('ai.quota'),
+  generate: (p) => callApi('ai.generate', p),
+  list: (brandId) => callApi('drafts.list', { brandId }),
+  update: (id, v) => callApi('drafts.update', { id, ...v }),
+  remove: (id) => callApi('drafts.delete', { id }),
+  retry: (p) => callApi('ai.retry', p),
+};

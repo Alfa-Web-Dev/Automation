@@ -37,6 +37,7 @@ export default function App() {
 
 function Main() {
   const [tab, setTab] = useState('dashboard');
+  const [epoch, setEpoch] = useState(0); // bumps when you tap Try again, so cards reload too
   const { brands, loaded, error, reload, save, remove } = useBrands();
   // 'all' shows every brand. Otherwise one brand id: screens only show that brand's data.
   const [brandId, setBrandId] = useState(readLastBrand);
@@ -55,7 +56,7 @@ function Main() {
   }, [brandId]);
 
   const screens = {
-    dashboard: <Dashboard brands={brands} loaded={loaded} brandId={brandId} onAddBrand={() => setTab('brands')} />,
+    dashboard: <Dashboard brands={brands} loaded={loaded} brandId={brandId} refresh={epoch} onAddBrand={() => setTab('brands')} />,
     brands: <Brands brands={brands} loaded={loaded} save={save} remove={remove} />,
     approvals: <Approvals brandId={brandId} />,
     calendar: <Calendar brandId={brandId} />,
@@ -84,7 +85,7 @@ function Main() {
       <main className="content">
         {error && (
           <div className="error-box">
-            {error} <button className="linkbtn" onClick={reload}>Try again</button>
+            {error} <button className="linkbtn" onClick={() => { reload(); setEpoch((n) => n + 1); }}>Try again</button>
           </div>
         )}
         {screens[tab]}

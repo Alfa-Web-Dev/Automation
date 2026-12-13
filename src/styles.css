@@ -143,3 +143,23 @@ a.btn.drive-link { display: block; margin-top: 16px; text-decoration: none; }
 .linkbtn { font: inherit; color: var(--accent); background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
 .meta + .meta { margin-top: 4px; }
 a.meta { color: var(--accent); display: inline-block; margin-top: 6px; }
+
+/* Phase 4: AI Content Studio */
+.studio-form { margin: 16px 0; }
+.studio-form .meta { margin: 8px 0; }
+.studio-form .btn[type='submit'] { width: 100%; }
+.checks { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.check { display: flex; align-items: center; gap: 6px; font-size: 15px; }
+.check input { width: 20px; height: 20px; accent-color: var(--accent); }
+.meter { height: 8px; border-radius: 999px; background: var(--line); overflow: hidden; margin: 10px 0 6px; }
+.meter > div { height: 100%; background: var(--accent); border-radius: 999px; }
+.chips-inline { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.draft .meta { margin-top: 4px; }
+.draft-title { font-weight: 600; margin-top: 10px; }
+.draft-text { white-space: pre-wrap; margin-top: 8px; font-size: 15px; line-height: 1.45; }
+.tags { color: var(--accent); }
+.notes { white-space: pre-wrap; border-left: 3px solid var(--line); padding-left: 10px; margin-top: 10px; }
+.err-text { color: var(--bad); }
+.actions.inline { margin-top: 12px; flex-wrap: wrap; }
+.actions.inline .btn { flex: 0 0 auto; margin-top: 0; }
+.btn.danger.small { padding: 8px 14px; }
