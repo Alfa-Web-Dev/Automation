@@ -13,7 +13,12 @@ Planning document: see the BrandPilot architecture and roadmap doc shared in the
 
 ## Status
 
-Phase 1 (foundation): app shell with sample data, and an APK built by GitHub Actions.
+Built so far: app shell (PWA), brand manager, Google sign-in + Sheets backend + Drive library, AI Content Studio
+(free quota controller), Approval Center, and Phase 6 automatic publishing (Facebook Pages first).
+
+Automatic publishing: approved posts are published by a 5-minute cloud job, with duplicate protection,
+brand isolation, retries and an emergency stop. See `docs/phase-6-facebook-setup.md`.
+Backend tests: `node tests/backend/backend.test.cjs`.
 
 ## Run on your PC
 

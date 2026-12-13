@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { moreItems } from '../data/placeholder.js';
+import Accounts from './Accounts.jsx';
+import Notifications from './Notifications.jsx';
 import Library from './Library.jsx';
 import Settings from './Settings.jsx';
 import Studio from './Studio.jsx';
@@ -8,12 +10,14 @@ export default function More({ brands, brandId, reloadBrands }) {
   const [openId, setOpenId] = useState(null);
   const open = moreItems.find((m) => m.id === openId);
 
-  if (open && ['library', 'settings', 'studio'].includes(open.id)) {
+  if (open && ['library', 'settings', 'studio', 'accounts', 'notifications'].includes(open.id)) {
     return (
       <>
         <button className="back" onClick={() => setOpenId(null)}>Back</button>
         {open.id === 'library' && <Library brands={brands} brandId={brandId} />}
         {open.id === 'settings' && <Settings brands={brands} reloadBrands={reloadBrands} />}
+        {open.id === 'accounts' && <Accounts brands={brands} brandId={brandId} />}
+        {open.id === 'notifications' && <Notifications />}
         {open.id === 'studio' && <Studio brands={brands} brandId={brandId} />}
       </>
     );

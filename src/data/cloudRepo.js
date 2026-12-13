@@ -21,3 +21,16 @@ export const cloudAi = {
   retry: (p) => callApi('ai.retry', p),
   approve: (p) => callApi('approvals.set', p),
 };
+
+export const cloudPublish = {
+  accounts: () => callApi('accounts.list'),
+  saveAccount: (p) => callApi('accounts.save', p),
+  removeAccount: (id) => callApi('accounts.delete', { id }),
+  checkAccount: (id) => callApi('accounts.check', { id }),
+  automation: () => callApi('automation.get'),
+  setAutomation: (enabled) => callApi('automation.set', { enabled }),
+  publishNow: (id) => callApi('publish.now', { id }),
+  resolve: (id, outcome) => callApi('publish.resolve', { id, outcome }),
+  notifications: () => callApi('notifications.list'),
+  markRead: () => callApi('notifications.read'),
+};

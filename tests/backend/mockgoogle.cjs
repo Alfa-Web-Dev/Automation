@@ -42,9 +42,18 @@ function makeEnv(opts = {}) {
   let lockBusy = false; let tokenInfo = null; let fetchCalls = 0;
   const geminiCalls = []; let geminiHandler = () => ({ code: 500, body: '{}' });
   let nowOffsetMs = 0;
+  const fbCalls = []; let fbHandler = () => ({ code: 200, body: { id: '1_2' } });
+  const mails = []; let mailQuota = 100;
+  const RealDate = Date;
+  class FakeDate extends RealDate {
+    constructor(...a) { if (a.length === 0) super(RealDate.now() + nowOffsetMs); else super(...a); }
+    static now() { return RealDate.now() + nowOffsetMs; }
+  }
   const g = {
     console, Logger: { log() {} },
-    SpreadsheetApp: { getActive: () => ss },
+    Date: FakeDate,
+    MailApp: { sendEmail: (to, subject, body) => mails.push({ to, subject, body }), getRemainingDailyQuota: () => mailQuota },
+    SpreadsheetApp: { getActive: () => ss, flush() {} },
     DriveApp: {
       createFolder: (n) => mkFolder(n),
       getFolderById: (id) => { if (!folders[id]) throw new Error('no folder'); return folders[id]; },
@@ -67,6 +76,11 @@ function makeEnv(opts = {}) {
         geminiCalls.push({ url, o }); const r = geminiHandler(o);
         return { getResponseCode: () => r.code, getContentText: () => r.body };
       }
+      if (String(url).includes('graph.facebook.com')) {
+        const call = { url, o }; fbCalls.push(call);
+        let r; try { r = fbHandler(call); } catch (e) { throw e; }
+        return { getResponseCode: () => r.code, getContentText: () => (typeof r.body === 'string' ? r.body : JSON.stringify(r.body)) };
+      }
       fetchCalls++; return { getResponseCode: () => (tokenInfo ? 200 : 400), getContentText: () => JSON.stringify(tokenInfo || {}) }; } },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ text: s, setMimeType() { return this; } }) },
   };
@@ -74,7 +88,7 @@ function makeEnv(opts = {}) {
   vm.runInContext(code.replace('PASTE_YOUR_CLIENT_ID_HERE', 'client-123').replace('PASTE_YOUR_EMAIL_HERE', 'Owner@Example.com').replace('AI_DAILY_LIMIT: 40', 'AI_DAILY_LIMIT: ' + (opts.dailyLimit ?? 40)), ctx);
   const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(body) } }).text);
   const goodToken = () => { tokenInfo = { aud: 'client-123', email: 'owner@example.com', email_verified: 'true', exp: String(Math.floor(Date.now() / 1000) + 3000) }; };
-  return { geminiCalls, setGemini: (fn) => { geminiHandler = fn; }, ctx, post, sheets, folders, files, addFile, props, setToken: (t) => { tokenInfo = t; }, goodToken, setLock: (b) => { lockBusy = b; }, fetchCount: () => fetchCalls, triggers };
+  return { fbCalls, mails, setFb: (fn) => { fbHandler = fn; }, advance: (ms) => { nowOffsetMs += ms; }, geminiCalls, setGemini: (fn) => { geminiHandler = fn; }, ctx, post, sheets, folders, files, addFile, props, setToken: (t) => { tokenInfo = t; }, goodToken, setLock: (b) => { lockBusy = b; }, fetchCount: () => fetchCalls, triggers };
 }
 
 

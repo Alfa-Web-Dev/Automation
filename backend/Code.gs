@@ -18,16 +18,22 @@ const CONFIG = {
   // AI settings. The API key is NOT here: add it as the script property GEMINI_API_KEY.
   AI_MODEL: 'gemini-2.5-flash', // use a model that your Google AI Studio shows as free
   AI_DAILY_LIMIT: 40, // keep this BELOW the daily limit that Google AI Studio shows for your model
+  // Publishing settings. Access tokens are NOT here: they go in Script properties (see the setup guide).
+  META_API_VERSION: 'v25.0', // Facebook Graph API version; can be overridden by the script property META_API_VERSION
+  EMAIL_NOTIFICATIONS: true, // email ALLOWED_EMAIL when a post is published or needs attention (free, 100 mails/day)
 };
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const LIMITS = { name: 60, description: 500, logo: 45000 }; // a Sheets cell holds at most 50,000 characters
 const SCAN_BUDGET_MS = 240000; // stop scanning after 4 minutes; Apps Script stops at 6
 
 const TABLES = {
   brands: ['id', 'name', 'url', 'niche', 'audience', 'description', 'logo', 'status', 'drive_folder_id', 'created_at', 'updated_at'],
-  drafts: ['id', 'request_id', 'brand_id', 'item_id', 'topic', 'platform', 'title', 'caption', 'hashtags', 'notes', 'status', 'approval_status', 'source', 'error', 'created_at', 'updated_at', 'decided_at', 'review_note', 'scheduled_for', 'approved_hash'],
+  drafts: ['id', 'request_id', 'brand_id', 'item_id', 'topic', 'platform', 'title', 'caption', 'hashtags', 'notes', 'status', 'approval_status', 'source', 'error', 'created_at', 'updated_at', 'decided_at', 'review_note', 'scheduled_for', 'approved_hash', 'publish_status', 'publish_error', 'published_at', 'post_url', 'publish_attempts', 'next_attempt_at'],
   quota_usage: ['id', 'period', 'used', 'updated_at'],
+  accounts: ['id', 'brand_id', 'platform', 'external_id', 'display_name', 'status', 'last_checked_at', 'last_error', 'created_at', 'updated_at'],
+  publish_log: ['id', 'draft_id', 'account_id', 'brand_id', 'platform', 'status', 'post_id', 'post_url', 'error', 'started_at', 'finished_at'],
+  notifications: ['id', 'kind', 'title', 'body', 'brand_id', 'draft_id', 'created_at', 'is_read'],
   content_items: ['id', 'brand_id', 'drive_file_id', 'name', 'mime_type', 'kind', 'size_bytes', 'process_status', 'created_at', 'updated_at', 'note'],
 };
 
@@ -64,7 +70,12 @@ function setup() {
   });
   if (!hasAiTrigger) ScriptApp.newTrigger('aiQueueTrigger').timeBased().everyMinutes(10).create();
 
-  Logger.log('Setup complete. Drive folder "BrandPilot" is ready. The 10-minute file scan and AI queue are on.');
+  const hasPublishTrigger = ScriptApp.getProjectTriggers().some(function (t) {
+    return t.getHandlerFunction() === 'publishTrigger';
+  });
+  if (!hasPublishTrigger) ScriptApp.newTrigger('publishTrigger').timeBased().everyMinutes(5).create();
+
+  Logger.log('Setup complete. Drive folder "BrandPilot" is ready. The file scan, AI queue and the (still switched OFF) publisher are scheduled.');
 }
 
 /* ---------- web entry points ---------- */
@@ -104,6 +115,16 @@ function aiQueueTrigger() {
   if (!lock.tryLock(5000)) return;
   try {
     processAiQueue_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function publishTrigger() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return;
+  try {
+    publishDue_();
   } finally {
     lock.releaseLock();
   }
@@ -176,6 +197,26 @@ function route_(action, p, email) {
       return withLock_(function () { return retryDraft_(p); });
     case 'approvals.set':
       return withLock_(function () { return setApproval_(p); });
+    case 'accounts.list':
+      return listAccounts_();
+    case 'accounts.save':
+      return withLock_(function () { return saveAccount_(p); });
+    case 'accounts.delete':
+      return withLock_(function () { return deleteAccount_(p); });
+    case 'accounts.check':
+      return withLock_(function () { return checkAccount_(p); });
+    case 'automation.get':
+      return automationState_();
+    case 'automation.set':
+      return withLock_(function () { return setAutomation_(p); });
+    case 'publish.now':
+      return withLock_(function () { return publishNow_(p); });
+    case 'publish.resolve':
+      return withLock_(function () { return resolveUncertain_(p); });
+    case 'notifications.list':
+      return listNotifications_();
+    case 'notifications.read':
+      return withLock_(function () { return markNotificationsRead_(); });
     case 'drafts.list':
       return listDrafts_(p);
     case 'drafts.update':
@@ -267,6 +308,10 @@ function deleteBrand_(p) {
   if (!readAll_('brands').some(function (b) { return b.id === id; })) throw err_('not_found', 'That brand no longer exists.');
   deleteRows_('content_items', function (r) { return r.brand_id === id; });
   deleteRows_('drafts', function (r) { return r.brand_id === id; });
+  readAll_('accounts').filter(function (a) { return a.brand_id === id; }).forEach(function (a) {
+    PropertiesService.getScriptProperties().deleteProperty(tokenName_(a));
+  });
+  deleteRows_('accounts', function (r) { return r.brand_id === id; });
   deleteRows_('brands', function (r) { return r.id === id; });
   return { deleted: id };
 }
@@ -413,6 +458,8 @@ function publicDraft_(r) {
     title: r.title, caption: r.caption, hashtags: r.hashtags ? r.hashtags.split(/\s+/).filter(Boolean) : [], notes: r.notes,
     status: r.status, approval: r.approval_status, source: r.source, error: r.error, createdAt: r.created_at, updatedAt: r.updated_at,
     decidedAt: r.decided_at, reviewNote: r.review_note, scheduledFor: r.scheduled_for,
+    publishStatus: r.publish_status, publishError: r.publish_error, publishedAt: r.published_at, postUrl: r.post_url,
+    attempts: Number(r.publish_attempts) || 0, nextAttemptAt: r.next_attempt_at,
   };
 }
 
@@ -636,6 +683,7 @@ function updateDraft_(p) {
   const d = readAll_('drafts').filter(function (r) { return r.id === p.id; })[0];
   if (!d) throw err_('not_found', 'That draft no longer exists.');
   if (d.status !== 'ready') throw err_('invalid', 'Only finished drafts can be edited.');
+  assertNotPublished_(d);
   const limits = PLATFORMS[d.platform];
   const caption = cleanText_(p.caption, limits.caption + 1);
   if (!caption) throw err_('invalid', 'The text cannot be empty.');
@@ -652,20 +700,23 @@ function updateDraft_(p) {
   d.review_note = '';
   d.scheduled_for = '';
   d.approved_hash = '';
+  resetPublish_(d);
   d.updated_at = new Date().toISOString();
   updateRow_('drafts', d);
   return publicDraft_(d);
 }
 
 function deleteDraft_(p) {
-  if (!readAll_('drafts').some(function (r) { return r.id === p.id; })) throw err_('not_found', 'That draft no longer exists.');
+  const found = readAll_('drafts').filter(function (r) { return r.id === p.id; })[0];
+  if (!found) throw err_('not_found', 'That draft no longer exists.');
+  if (found.publish_status === 'publishing') throw err_('invalid', 'This post is being published right now.');
   deleteRows_('drafts', function (r) { return r.id === p.id; });
   return { deleted: p.id };
 }
 
 /* ---------- approval center ---------- */
 // The ONLY way a draft becomes approved. AI code never sets this. The publisher (a later phase)
-// must publish only drafts that are approved AND whose content still matches approved_hash.
+// publishes only drafts that are approved AND whose content still matches approved_hash (see publishDue_).
 
 function contentHash_(d) {
   const text = [d.platform, d.title, d.caption, d.hashtags].join('\u0001');
@@ -689,6 +740,7 @@ function setApproval_(p) {
   const decision = String(p.decision || '');
   if (['approved', 'rejected', 'pending'].indexOf(decision) === -1) throw err_('invalid', 'Unknown decision.');
   if (d.status !== 'ready') throw err_('invalid', 'Only finished drafts can be reviewed.');
+  assertNotPublished_(d);
 
   const now = new Date();
   d.approval_status = decision;
@@ -696,6 +748,7 @@ function setApproval_(p) {
   d.review_note = decision === 'rejected' ? cleanText_(p.note, 300) : '';
   d.scheduled_for = '';
   d.approved_hash = '';
+  resetPublish_(d);
 
   if (decision === 'approved') {
     const brand = readAll_('brands').filter(function (b) { return b.id === d.brand_id; })[0];
@@ -715,6 +768,416 @@ function setApproval_(p) {
   d.updated_at = now.toISOString();
   updateRow_('drafts', d);
   return publicDraft_(d);
+}
+
+/* ---------- publishing: accounts, connectors, automatic publisher ---------- */
+// SAFETY RULES (each one is covered by a test):
+//  1. Only drafts that are approved AND still match approved_hash are ever published.
+//  2. A draft is only published to the account of ITS OWN brand. One account cannot belong to two brands.
+//  3. Nothing is ever posted twice: a log row is written BEFORE the post is sent. If the result is unknown
+//     (network cut, server error) the post is marked "uncertain" and is NEVER retried automatically.
+//  4. A post is "published" only when the platform returned a post id.
+//  5. Access tokens live only in Script properties. They are never stored in the Sheet, sent to the app or logged.
+//  6. The automation switch is OFF until you turn it on.
+
+const PUBLISH = { GRACE_MS: 24 * 3600000, STUCK_MS: 10 * 60000, MAX_ATTEMPTS: 3, PER_RUN: 8, BUDGET_MS: 240000 };
+const RETRY_STATES = ['', 'retry', 'no_account'];
+const LOCKED_STATES = ['published', 'publishing', 'uncertain'];
+
+const CONNECTORS = {
+  facebook: {
+    label: 'Facebook Page',
+    idHint: 'the numeric Page ID',
+    validId: function (id) { return /^\d{5,25}$/.test(id); },
+    publish: function (account, d) { return facebookPublish_(account, d); },
+    check: function (account) { return facebookCheck_(account); },
+  },
+  // instagram and youtube need image/video files; they are added in a later phase.
+};
+
+function assertNotPublished_(d) {
+  if (LOCKED_STATES.indexOf(d.publish_status) !== -1) {
+    throw err_('invalid', d.publish_status === 'published' ? 'This post is already published.' : 'This post is being published or needs your check first.');
+  }
+}
+
+function resetPublish_(d) {
+  d.publish_status = '';
+  d.publish_error = '';
+  d.published_at = '';
+  d.post_url = '';
+  d.publish_attempts = '';
+  d.next_attempt_at = '';
+}
+
+function tokenName_(a) {
+  return 'TOKEN_' + String(a.id).toUpperCase();
+}
+
+function tokenFor_(a) {
+  return PropertiesService.getScriptProperties().getProperty(tokenName_(a)) || '';
+}
+
+function metaVersion_() {
+  return PropertiesService.getScriptProperties().getProperty('META_API_VERSION') || CONFIG.META_API_VERSION;
+}
+
+/* --- accounts --- */
+
+function publicAccount_(a) {
+  return {
+    id: a.id, brandId: a.brand_id, platform: a.platform, externalId: a.external_id, displayName: a.display_name, status: a.status,
+    lastCheckedAt: a.last_checked_at, lastError: a.last_error, tokenName: tokenName_(a), hasToken: !!tokenFor_(a),
+  };
+}
+
+function listAccounts_() {
+  return readAll_('accounts').map(publicAccount_);
+}
+
+function saveAccount_(p) {
+  const brand = readAll_('brands').filter(function (b) { return b.id === p.brandId; })[0];
+  if (!brand) throw err_('not_found', 'That brand no longer exists.');
+  const platform = String(p.platform || '');
+  const conn = CONNECTORS[platform];
+  if (!conn) throw err_('invalid', 'Automatic posting for ' + (platform || 'this platform') + ' is not available yet.');
+  const externalId = String(p.externalId || '').trim();
+  if (!conn.validId(externalId)) throw err_('invalid', 'Enter ' + conn.idHint + ' (digits only).');
+  const all = readAll_('accounts');
+  const clash = all.filter(function (a) { return a.platform === platform && a.external_id === externalId && a.id !== p.id; })[0];
+  if (clash) throw err_('invalid', 'That account is already connected' + (clash.brand_id === brand.id ? '.' : ' to a different brand. One account can belong to only one brand.'));
+  const existing = all.filter(function (a) { return a.id === p.id; })[0];
+  const sameSlot = all.filter(function (a) { return a.brand_id === brand.id && a.platform === platform && a.id !== p.id; })[0];
+  if (sameSlot) throw err_('invalid', 'This brand already has a ' + conn.label + '. Remove it first.');
+  const now = new Date().toISOString();
+  const name = cleanText_(p.displayName, 80);
+  if (existing) {
+    if (existing.brand_id !== brand.id) throw err_('invalid', 'An account cannot be moved to another brand. Remove it and add it again.');
+    if (existing.external_id !== externalId) { existing.status = 'new'; existing.last_error = ''; }
+    existing.external_id = externalId;
+    existing.display_name = name || existing.display_name;
+    existing.updated_at = now;
+    updateRow_('accounts', existing);
+    return publicAccount_(existing);
+  }
+  const row = {
+    id: 'acct_' + Utilities.getUuid().replace(/-/g, '').slice(0, 10), brand_id: brand.id, platform: platform, external_id: externalId,
+    display_name: name, status: 'new', last_checked_at: '', last_error: '', created_at: now, updated_at: now,
+  };
+  appendRows_('accounts', [row]);
+  return publicAccount_(row);
+}
+
+function deleteAccount_(p) {
+  const a = readAll_('accounts').filter(function (r) { return r.id === p.id; })[0];
+  if (!a) throw err_('not_found', 'That account no longer exists.');
+  PropertiesService.getScriptProperties().deleteProperty(tokenName_(a));
+  deleteRows_('accounts', function (r) { return r.id === a.id; });
+  return { deleted: a.id };
+}
+
+function checkAccount_(p) {
+  const a = readAll_('accounts').filter(function (r) { return r.id === p.id; })[0];
+  if (!a) throw err_('not_found', 'That account no longer exists.');
+  const r = CONNECTORS[a.platform].check(a);
+  a.last_checked_at = new Date().toISOString();
+  if (r.ok) {
+    a.status = 'connected';
+    a.last_error = '';
+    if (r.name) a.display_name = r.name;
+  } else {
+    a.status = r.kind === 'token' || r.kind === 'missing_token' ? 'needs_reconnect' : a.status === 'connected' ? 'connected' : 'new';
+    a.last_error = r.message;
+  }
+  a.updated_at = a.last_checked_at;
+  updateRow_('accounts', a);
+  return publicAccount_(a);
+}
+
+/* --- Facebook Page connector (official Graph API) --- */
+
+function graphRequest_(method, path, a, form) {
+  const token = tokenFor_(a);
+  if (!token) {
+    return { ok: false, kind: 'missing_token', sure: true, message: 'No access token yet. Add the script property ' + tokenName_(a) + '.' };
+  }
+  const opts = { method: method, headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true };
+  if (form) opts.payload = form;
+  const scrub = function (t) { return String(t).split(token).join('***'); };
+  let resp;
+  try {
+    resp = UrlFetchApp.fetch('https://graph.facebook.com/' + metaVersion_() + path, opts);
+  } catch (e) {
+    return { ok: false, kind: 'network', sure: false, message: 'Could not get an answer from Facebook.' };
+  }
+  const status = resp.getResponseCode();
+  let body = {};
+  try { body = JSON.parse(resp.getContentText()); } catch (e) { body = {}; }
+  if (status >= 200 && status < 300) return { ok: true, body: body };
+  const fe = body.error || {};
+  const code = Number(fe.code) || 0;
+  const msg = cleanText_(scrub(fe.message || 'Facebook answered with HTTP ' + status + '.'), 300);
+  let kind = 'rejected';
+  let sure = true; // true = Facebook clearly did NOT create the post
+  if (status >= 500 || code === 1 || code === 2) { kind = 'server'; sure = false; }
+  else if ([4, 17, 32, 341, 613].indexOf(code) !== -1 || status === 429) kind = 'rate';
+  else if (code === 190 || code === 102) kind = 'token';
+  else if (code === 10 || (code >= 200 && code <= 299)) kind = 'permission';
+  return { ok: false, kind: kind, sure: sure, message: msg };
+}
+
+function facebookCheck_(a) {
+  const r = graphRequest_('get', '/' + a.external_id + '?fields=id,name', a, null);
+  if (!r.ok) return r;
+  if (String(r.body.id) !== String(a.external_id)) return { ok: false, kind: 'rejected', message: 'Facebook returned a different Page than the ID you entered.' };
+  return { ok: true, name: cleanText_(r.body.name, 80) };
+}
+
+function facebookPublish_(a, d) {
+  const tags = String(d.hashtags || '').split(/\s+/).filter(Boolean).map(function (t) { return t.charAt(0) === '#' ? t : '#' + t; });
+  const message = d.caption + (tags.length ? '\n\n' + tags.join(' ') : '');
+  const r = graphRequest_('post', '/' + a.external_id + '/feed', a, { message: message });
+  if (!r.ok) return r;
+  const id = r.body && r.body.id ? String(r.body.id) : '';
+  if (!id) return { ok: false, kind: 'server', sure: false, message: 'Facebook did not confirm the post.' };
+  return { ok: true, postId: id, url: 'https://www.facebook.com/' + id };
+}
+
+/* --- notifications --- */
+
+function notify_(kind, title, body, brandId, draftId) {
+  try {
+    appendRows_('notifications', [{
+      id: 'note_' + Utilities.getUuid().replace(/-/g, '').slice(0, 12), kind: kind, title: cleanText_(title, 120), body: cleanText_(body, 400),
+      brand_id: brandId || '', draft_id: draftId || '', created_at: new Date().toISOString(), is_read: '',
+    }]);
+    const rows = readAll_('notifications');
+    if (rows.length > 200) {
+      const drop = rows.slice(0, rows.length - 200).map(function (r) { return r.id; });
+      deleteRows_('notifications', function (r) { return drop.indexOf(r.id) !== -1; });
+    }
+    if (CONFIG.EMAIL_NOTIFICATIONS && typeof MailApp !== 'undefined' && MailApp.getRemainingDailyQuota() > 5) {
+      MailApp.sendEmail(CONFIG.ALLOWED_EMAIL, 'BrandPilot: ' + title, body);
+    }
+  } catch (e) {
+    console.error('notify failed: ' + String(e && e.message));
+  }
+}
+
+function listNotifications_() {
+  const all = readAll_('notifications');
+  return {
+    unread: all.filter(function (r) { return !r.is_read; }).length,
+    items: all.slice().reverse().slice(0, 60).map(function (r) {
+      return { id: r.id, kind: r.kind, title: r.title, body: r.body, brandId: r.brand_id, draftId: r.draft_id, createdAt: r.created_at, read: !!r.is_read };
+    }),
+  };
+}
+
+function markNotificationsRead_() {
+  readAll_('notifications').filter(function (r) { return !r.is_read; }).forEach(function (r) { r.is_read = '1'; updateRow_('notifications', r); });
+  return listNotifications_();
+}
+
+/* --- automation switch and status --- */
+
+function automationOn_() {
+  return PropertiesService.getScriptProperties().getProperty('AUTOMATION') === 'on';
+}
+
+function automationState_() {
+  const props = PropertiesService.getScriptProperties();
+  const drafts = readAll_('drafts');
+  return {
+    enabled: automationOn_(),
+    lastRun: props.getProperty('LAST_PUBLISH_RUN') || '',
+    waiting: drafts.filter(function (d) { return d.approval_status === 'approved' && RETRY_STATES.indexOf(d.publish_status) !== -1; }).length,
+    needsAttention: drafts.filter(function (d) { return ['failed', 'uncertain', 'missed', 'blocked'].indexOf(d.publish_status) !== -1; }).length,
+    publishedCount: drafts.filter(function (d) { return d.publish_status === 'published'; }).length,
+  };
+}
+
+function setAutomation_(p) {
+  PropertiesService.getScriptProperties().setProperty('AUTOMATION', p.enabled === true ? 'on' : 'off');
+  return automationState_();
+}
+
+/* --- the publisher --- */
+
+function logRows_(draftId) {
+  return readAll_('publish_log').filter(function (l) { return l.draft_id === draftId; });
+}
+
+function setPublish_(d, status, error, extra) {
+  d.publish_status = status;
+  d.publish_error = error || '';
+  Object.keys(extra || {}).forEach(function (k) { d[k] = extra[k]; });
+  d.updated_at = new Date().toISOString();
+  updateRow_('drafts', d);
+}
+
+// Anything "started" for more than 10 minutes had an unknown outcome: never retry it by itself.
+function markStuck_() {
+  const now = Date.now();
+  readAll_('publish_log').filter(function (l) {
+    return l.status === 'started' && now - new Date(l.started_at).getTime() > PUBLISH.STUCK_MS;
+  }).forEach(function (l) {
+    l.status = 'uncertain';
+    l.error = 'The result was never recorded.';
+    l.finished_at = new Date().toISOString();
+    updateRow_('publish_log', l);
+    const d = readAll_('drafts').filter(function (x) { return x.id === l.draft_id; })[0];
+    if (d && d.publish_status !== 'published') {
+      setPublish_(d, 'uncertain', 'We could not confirm whether this was posted. Check the Page, then tell BrandPilot what happened.');
+      notify_('attention', 'Check this post', 'We could not confirm whether a ' + d.platform + ' post went out. Open Approvals to resolve it.', d.brand_id, d.id);
+    }
+  });
+}
+
+function dueTime_(d) {
+  return d.scheduled_for || d.decided_at || d.updated_at;
+}
+
+function publishDue_() {
+  if (!automationOn_()) return { ran: false };
+  const props = PropertiesService.getScriptProperties();
+  const start = Date.now();
+  props.setProperty('LAST_PUBLISH_RUN', new Date().toISOString());
+  markStuck_();
+  const now = Date.now();
+  const due = readAll_('drafts').filter(function (d) {
+    return d.approval_status === 'approved' && d.status === 'ready' && RETRY_STATES.indexOf(d.publish_status) !== -1 &&
+      new Date(dueTime_(d)).getTime() <= now && (!d.next_attempt_at || new Date(d.next_attempt_at).getTime() <= now);
+  }).sort(function (a, b) { return new Date(dueTime_(a)) - new Date(dueTime_(b)); });
+  let attempted = 0;
+  for (let i = 0; i < due.length; i++) {
+    if (attempted >= PUBLISH.PER_RUN || Date.now() - start > PUBLISH.BUDGET_MS) break;
+    if (processDraft_(due[i], false)) attempted++;
+  }
+  return { ran: true, attempted: attempted };
+}
+
+// Returns true when a post was actually sent to a platform.
+function processDraft_(d, manual) {
+  const brand = readAll_('brands').filter(function (b) { return b.id === d.brand_id; })[0];
+  if (!brand || brand.status === 'paused') return false; // paused brands never publish
+
+  if (!d.approved_hash || contentHash_(d) !== d.approved_hash) {
+    setPublish_(d, 'blocked', 'The text changed after it was approved. Approve it again.');
+    notify_('attention', 'Post blocked', 'A ' + d.platform + ' post for ' + brand.name + ' changed after approval, so it was not published.', d.brand_id, d.id);
+    return false;
+  }
+  const conn = CONNECTORS[d.platform];
+  if (!conn) {
+    if (d.publish_status !== 'unsupported') setPublish_(d, 'unsupported', 'Automatic posting for ' + d.platform + ' is not available yet. Post this one by hand.');
+    return false;
+  }
+  if (!manual && Date.now() - new Date(dueTime_(d)).getTime() > PUBLISH.GRACE_MS) {
+    setPublish_(d, 'missed', 'This post was more than a day late, so it was not published automatically. Use Publish now if you still want it.');
+    notify_('attention', 'Post missed', 'A ' + d.platform + ' post for ' + brand.name + ' was not published in time.', d.brand_id, d.id);
+    return false;
+  }
+  const account = readAll_('accounts').filter(function (a) { return a.brand_id === d.brand_id && a.platform === d.platform; })[0];
+  if (!account || account.brand_id !== d.brand_id || account.platform !== d.platform) {
+    if (d.publish_status !== 'no_account') setPublish_(d, 'no_account', 'No ' + conn.label + ' is connected to ' + brand.name + ' yet.');
+    return false;
+  }
+  if (account.status !== 'connected') {
+    const msg = 'The ' + conn.label + ' for ' + brand.name + ' is not connected. Open Social accounts and check the connection.';
+    if (d.publish_error !== msg || d.publish_status !== 'no_account') setPublish_(d, 'no_account', msg);
+    return false;
+  }
+
+  // Duplicate protection: look at every earlier attempt for this exact post.
+  const logs = logRows_(d.id);
+  const done = logs.filter(function (l) { return l.status === 'published'; })[0];
+  if (done) {
+    setPublish_(d, 'published', '', { published_at: done.finished_at, post_url: done.post_url });
+    return false;
+  }
+  if (logs.some(function (l) { return l.status === 'started' || l.status === 'uncertain'; })) {
+    if (d.publish_status !== 'uncertain') setPublish_(d, 'uncertain', 'We could not confirm whether this was posted. Check the Page, then tell BrandPilot what happened.');
+    return false;
+  }
+
+  const attempts = (Number(d.publish_attempts) || 0) + 1;
+  const logId = 'log_' + Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+  appendRows_('publish_log', [{
+    id: logId, draft_id: d.id, account_id: account.id, brand_id: d.brand_id, platform: d.platform, status: 'started', started_at: new Date().toISOString(),
+  }]);
+  setPublish_(d, 'publishing', '', { publish_attempts: attempts, next_attempt_at: '' });
+  if (typeof SpreadsheetApp.flush === 'function') SpreadsheetApp.flush();
+
+  const res = conn.publish(account, d);
+  const log = readAll_('publish_log').filter(function (l) { return l.id === logId; })[0];
+  log.finished_at = new Date().toISOString();
+  if (res.ok) {
+    log.status = 'published'; log.post_id = res.postId; log.post_url = res.url;
+    updateRow_('publish_log', log);
+    setPublish_(d, 'published', '', { published_at: log.finished_at, post_url: res.url, next_attempt_at: '' });
+    notify_('published', 'Published to ' + conn.label, brand.name + ': your ' + d.platform + ' post is live. ' + res.url, d.brand_id, d.id);
+    return true;
+  }
+  log.error = res.message;
+  if (!res.sure) {
+    log.status = 'uncertain';
+    updateRow_('publish_log', log);
+    setPublish_(d, 'uncertain', 'We could not confirm whether this was posted (' + res.message + '). Check the Page, then tell BrandPilot what happened.');
+    notify_('attention', 'Check this post', 'A ' + d.platform + ' post for ' + brand.name + ' may or may not have gone out. Open Approvals to resolve it.', d.brand_id, d.id);
+    return true;
+  }
+  log.status = 'failed';
+  updateRow_('publish_log', log);
+  if (res.kind === 'rate' && attempts < PUBLISH.MAX_ATTEMPTS) {
+    setPublish_(d, 'retry', res.message, { next_attempt_at: new Date(Date.now() + attempts * 15 * 60000).toISOString() });
+    return true;
+  }
+  if (res.kind === 'token' || res.kind === 'missing_token') {
+    account.status = 'needs_reconnect';
+    account.last_error = res.message;
+    account.updated_at = log.finished_at;
+    updateRow_('accounts', account);
+  }
+  setPublish_(d, 'failed', res.message);
+  notify_('failed', 'Publishing failed', brand.name + ' (' + d.platform + '): ' + res.message, d.brand_id, d.id);
+  return true;
+}
+
+function publishNow_(p) {
+  const d = readAll_('drafts').filter(function (r) { return r.id === p.id; })[0];
+  if (!d) throw err_('not_found', 'That draft no longer exists.');
+  if (d.approval_status !== 'approved' || d.status !== 'ready') throw err_('invalid', 'Only approved posts can be published.');
+  if (['published', 'publishing', 'uncertain', 'blocked'].indexOf(d.publish_status) !== -1) {
+    throw err_('invalid', d.publish_status === 'published' ? 'This post is already published.' : 'This post cannot be published right now. Open its details.');
+  }
+  d.publish_attempts = '';
+  d.next_attempt_at = '';
+  const brand = readAll_('brands').filter(function (b) { return b.id === d.brand_id; })[0];
+  if (brand && brand.status === 'paused') throw err_('invalid', 'This brand is paused. Set it to active first.');
+  processDraft_(d, true);
+  return publicDraft_(readAll_('drafts').filter(function (r) { return r.id === d.id; })[0]);
+}
+
+// For a post whose outcome is unknown. The owner looks at the Page and tells us what happened.
+function resolveUncertain_(p) {
+  const d = readAll_('drafts').filter(function (r) { return r.id === p.id; })[0];
+  if (!d) throw err_('not_found', 'That draft no longer exists.');
+  if (d.publish_status !== 'uncertain') throw err_('invalid', 'This post does not need checking.');
+  const outcome = String(p.outcome || '');
+  if (['posted', 'not_posted'].indexOf(outcome) === -1) throw err_('invalid', 'Unknown choice.');
+  const now = new Date().toISOString();
+  logRows_(d.id).filter(function (l) { return l.status === 'started' || l.status === 'uncertain'; }).forEach(function (l) {
+    l.status = outcome === 'posted' ? 'published' : 'abandoned';
+    l.finished_at = now;
+    updateRow_('publish_log', l);
+  });
+  if (outcome === 'posted') {
+    setPublish_(d, 'published', '', { published_at: now, post_url: '', next_attempt_at: '' });
+  } else {
+    // Back in the queue: the next publishing run (or Publish now) will try again.
+    setPublish_(d, 'no_account', 'Waiting for the next publishing run.', { publish_attempts: '', next_attempt_at: '' });
+  }
+  return publicDraft_(readAll_('drafts').filter(function (r) { return r.id === d.id; })[0]);
 }
 
 /* ---------- Google Sheets as a database ---------- */

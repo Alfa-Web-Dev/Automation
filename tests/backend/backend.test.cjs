@@ -39,7 +39,7 @@ t('setup creates tables, folders and one of each trigger, and is safe to run twi
   const e = makeEnv(); e.ctx.setup(); e.ctx.setup();
   assert.ok(e.sheets.brands && e.sheets.content_items);
   assert.equal(e.sheets.brands.rows[0][0], 'id');
-  assert.deepEqual(e.triggers.map((t) => t.getHandlerFunction()).sort(), ['aiQueueTrigger', 'scanTrigger']);
+  assert.deepEqual(e.triggers.map((t) => t.getHandlerFunction()).sort(), ['aiQueueTrigger', 'publishTrigger', 'scanTrigger']);
   assert.equal(Object.values(e.folders).filter((f) => f.name === 'BrandPilot').length, 1);
 });
 
@@ -258,7 +258,13 @@ t('drafts are listed per brand and removed with their brand', () => {
 });
 t('single draft can be deleted', () => { const e = ai(); const a = mk(e, {}).data; const r = gen(e, a.id).data; assert.equal(call(e, 'drafts.delete', { id: r[0].id }).ok, true); assert.equal(call(e, 'drafts.list', {}).data.length, 2); assert.equal(call(e, 'drafts.delete', { id: r[0].id }).error.code, 'not_found'); });
 t('quota report says whether the key is set and the next reset', () => { const e = ai(); const q = call(e, 'ai.quota').data; assert.equal(q.keyConfigured, true); assert.equal(q.limit, 40); assert.ok(new Date(q.resetsAt) > new Date() && new Date(q.resetsAt) - new Date() <= 25 * 3600000); });
-t('nothing in the AI flow can publish', () => { const src = require('fs').readFileSync(require('path').join(__dirname, '../../backend/Code.gs'), 'utf8'); assert.ok(!/googleapis\.com\/(youtube|upload)|graph\.facebook/.test(src)); });
+t('nothing in the AI flow can publish or approve', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, '../../backend/Code.gs'), 'utf8');
+  ['generateDrafts_', 'runRequest_', 'callGemini_', 'processAiQueue_', 'retryDraft_', 'buildPrompt_'].forEach((fn) => {
+    const i = src.indexOf('function ' + fn + '('); const body = src.slice(i, src.indexOf('\nfunction ', i + 10));
+    assert.ok(!/graph\.facebook|googleapis\.com\/(youtube|upload)|approval_status\s*=\s*'approved'|publishDue_|processDraft_|CONNECTORS/.test(body), fn + ' must not publish or approve');
+  });
+});
 
 // ---------- approval center ----------
 const setA = (e, id, decision, extra) => call(e, 'approvals.set', Object.assign({ id, decision }, extra));
@@ -325,5 +331,220 @@ t('generating, retrying and the queue never create approvals', () => {
   assert.ok(e.sheets.drafts.rows.slice(1).every((r) => r[e.sheets.drafts.rows[0].indexOf('approved_hash')] === ''));
 });
 t('approving needs a valid sign-in', () => { const { e, yt } = readyDrafts(); const r = e.post({ action: 'approvals.set', payload: { id: yt.id, decision: 'approved' } }); assert.equal(r.error.code, 'auth'); });
+
+
+// ---------- publishing ----------
+const PAGE = '123456789', TOKEN = 'EAAB-secret-token-value';
+const fbOk = (c) => (String(c.url).includes('?fields=') ? { code: 200, body: { id: PAGE, name: 'Tools Hub Page' } } : { code: 200, body: { id: PAGE + '_555' } });
+const posts = (e) => e.fbCalls.filter((c) => c.o.method === 'post');
+// A brand with a connected Facebook Page and one approved Facebook draft.
+const pubReady = (opts = {}) => {
+  const r = readyDrafts(); const { e, a, fb } = r;
+  e.setFb(fbOk);
+  const acc = call(e, 'accounts.save', { brandId: a.id, platform: 'facebook', externalId: PAGE }).data;
+  if (opts.token !== false) e.props[acc.tokenName] = TOKEN;
+  if (opts.check !== false) call(e, 'accounts.check', { id: acc.id });
+  if (opts.approve !== false) { const x = setA(e, fb.id, 'approved', opts.when ? { scheduledFor: opts.when } : {}); assert.equal(x.ok, true, JSON.stringify(x)); }
+  if (opts.on !== false) call(e, 'automation.set', { enabled: true });
+  return Object.assign(r, { acc });
+};
+const dState = (e, id) => call(e, 'drafts.list', {}).data.find((x) => x.id === id);
+
+t('publisher: new routes need a valid sign-in', () => {
+  const e = ready();
+  ['accounts.list', 'accounts.save', 'automation.get', 'automation.set', 'publish.now', 'notifications.list'].forEach((a) => assert.equal(e.post({ action: a, payload: {} }).error.code, 'auth'));
+});
+t('publisher: accounts - only supported platforms, valid id, one per brand and platform', () => {
+  const { e, a } = readyDrafts();
+  assert.match(call(e, 'accounts.save', { brandId: a.id, platform: 'instagram', externalId: PAGE }).error.message, /not available yet/);
+  assert.match(call(e, 'accounts.save', { brandId: a.id, platform: 'facebook', externalId: 'abc' }).error.message, /digits/);
+  assert.equal(call(e, 'accounts.save', { brandId: 'nope', platform: 'facebook', externalId: PAGE }).error.code, 'not_found');
+  assert.equal(call(e, 'accounts.save', { brandId: a.id, platform: 'facebook', externalId: PAGE }).ok, true);
+  assert.match(call(e, 'accounts.save', { brandId: a.id, platform: 'facebook', externalId: '987654321' }).error.message, /already has/);
+});
+t('publisher: ONE account can never belong to two brands', () => {
+  const { e, a } = readyDrafts(); const b = mk(e, { name: 'Other Brand', url: 'other.com' }).data;
+  assert.equal(call(e, 'accounts.save', { brandId: a.id, platform: 'facebook', externalId: PAGE }).ok, true);
+  const r = call(e, 'accounts.save', { brandId: b.id, platform: 'facebook', externalId: PAGE });
+  assert.equal(r.ok, false); assert.match(r.error.message, /different brand/);
+});
+t('publisher: token is never returned, never stored in the sheet, never in a URL', () => {
+  const { e, acc, fb } = pubReady(); e.ctx.publishTrigger();
+  const dump = JSON.stringify(call(e, 'accounts.list', {}).data) + JSON.stringify(call(e, 'drafts.list', {}).data) + JSON.stringify(call(e, 'notifications.list', {}).data);
+  assert.ok(!dump.includes(TOKEN));
+  assert.ok(!JSON.stringify(e.sheets).includes(TOKEN));
+  const listed = call(e, 'accounts.list', {}).data[0]; assert.equal(listed.hasToken, true); assert.match(listed.tokenName, /^TOKEN_ACCT_/);
+  e.fbCalls.forEach((c) => { assert.ok(!String(c.url).includes(TOKEN)); assert.equal(c.o.headers.Authorization, 'Bearer ' + TOKEN); assert.ok(!JSON.stringify(c.o.payload || {}).includes(TOKEN)); });
+});
+t('publisher: check connection - missing token, wrong token, good token', () => {
+  const { e, a } = readyDrafts(); e.setFb(fbOk);
+  const acc = call(e, 'accounts.save', { brandId: a.id, platform: 'facebook', externalId: PAGE }).data;
+  let r = call(e, 'accounts.check', { id: acc.id }).data; assert.equal(r.status, 'needs_reconnect'); assert.match(r.lastError, /TOKEN_ACCT_/); assert.equal(e.fbCalls.length, 0);
+  e.props[acc.tokenName] = TOKEN; e.setFb(() => ({ code: 400, body: { error: { code: 190, message: 'Invalid OAuth access token ' + TOKEN } } }));
+  r = call(e, 'accounts.check', { id: acc.id }).data; assert.equal(r.status, 'needs_reconnect'); assert.ok(!r.lastError.includes(TOKEN), 'token scrubbed from messages');
+  e.setFb(fbOk); r = call(e, 'accounts.check', { id: acc.id }).data; assert.equal(r.status, 'connected'); assert.equal(r.displayName, 'Tools Hub Page');
+  e.setFb(() => ({ code: 200, body: { id: '555555555', name: 'Someone Else' } }));
+  r = call(e, 'accounts.check', { id: acc.id }).data; assert.equal(r.status, 'connected', 'a failed re-check does not disconnect a working account'); assert.match(r.lastError, /different Page/);
+});
+t('publisher: automation is OFF by default and nothing is posted while off', () => {
+  const { e } = pubReady({ on: false }); assert.equal(call(e, 'automation.get', {}).data.enabled, false);
+  e.ctx.publishTrigger(); assert.equal(posts(e).length, 0);
+  call(e, 'automation.set', { enabled: true }); e.ctx.publishTrigger(); assert.equal(posts(e).length, 1);
+  call(e, 'automation.set', { enabled: false }); assert.equal(call(e, 'automation.get', {}).data.enabled, false);
+});
+t('publisher: an approved post is published ONCE, with the right text, to the right Page, and recorded', () => {
+  const { e, fb } = pubReady(); e.ctx.publishTrigger(); e.advance(600000); e.ctx.publishTrigger(); e.ctx.publishTrigger();
+  assert.equal(posts(e).length, 1, 'exactly one request');
+  const c = posts(e)[0]; assert.match(c.url, new RegExp('/v25\\.0/' + PAGE + '/feed$')); assert.ok(String(c.o.payload.message).startsWith(fb.caption));
+  const d = dState(e, fb.id); assert.equal(d.publishStatus, 'published'); assert.equal(d.postUrl, 'https://www.facebook.com/' + PAGE + '_555'); assert.ok(d.publishedAt);
+  const log = e.sheets.publish_log.rows.slice(1); assert.equal(log.length, 1); assert.equal(log[0][e.sheets.publish_log.rows[0].indexOf('status')], 'published');
+  const n = call(e, 'notifications.list', {}).data; assert.equal(n.items[0].kind, 'published'); assert.equal(n.unread, 1);
+  assert.equal(e.mails.length, 1); assert.equal(e.mails[0].to, 'Owner@Example.com'); assert.ok(!e.mails[0].body.includes(TOKEN));
+  assert.equal(call(e, 'notifications.read', {}).data.unread, 0);
+});
+t('publisher: hashtags are appended with #', () => {
+  const { e, fb } = pubReady(); e.ctx.publishTrigger(); const m = String(posts(e)[0].o.payload.message);
+  if (fb.hashtags.length) assert.ok(fb.hashtags.every((h) => m.includes(h.charAt(0) === '#' ? h : '#' + h)));
+});
+t('publisher: a future schedule waits, then publishes when the time comes', () => {
+  const { e, fb } = pubReady({ when: new Date(Date.now() + 3600000).toISOString() });
+  e.ctx.publishTrigger(); assert.equal(posts(e).length, 0); e.advance(1800000); e.ctx.publishTrigger(); assert.equal(posts(e).length, 0);
+  e.advance(1900000); e.ctx.publishTrigger(); assert.equal(posts(e).length, 1); assert.equal(dState(e, fb.id).publishStatus, 'published');
+});
+t('publisher: pending and rejected drafts are never published', () => {
+  const { e, yt, ig, fb } = pubReady({ approve: false });
+  setA(e, ig.id, 'rejected', { note: 'no' }); e.ctx.publishTrigger(); assert.equal(posts(e).length, 0);
+  setA(e, fb.id, 'approved'); setA(e, fb.id, 'pending'); e.ctx.publishTrigger(); assert.equal(posts(e).length, 0);
+});
+t('publisher: a changed approved draft is blocked, not published', () => {
+  const { e, fb } = pubReady(); const i = e.sheets.drafts.rows.findIndex((x) => x[0] === fb.id); const col = e.sheets.drafts.rows[0].indexOf('caption');
+  e.sheets.drafts.rows[i][col] = 'Sneaky edit after approval'; e.ctx.publishTrigger();
+  assert.equal(posts(e).length, 0); const d = dState(e, fb.id); assert.equal(d.publishStatus, 'blocked'); assert.match(d.publishError, /changed after/);
+  assert.equal(call(e, 'publish.now', { id: fb.id }).error.code, 'invalid');
+});
+t('publisher: editing after approval resets it, so it is not published', () => {
+  const { e, fb } = pubReady({ on: false }); call(e, 'drafts.update', { id: fb.id, caption: 'New text', title: '', hashtags: [] });
+  call(e, 'automation.set', { enabled: true }); e.ctx.publishTrigger(); assert.equal(posts(e).length, 0); assert.equal(dState(e, fb.id).approval, 'pending');
+});
+t('publisher: BRAND ISOLATION - brand B never posts through brand A\'s Page', () => {
+  const r = pubReady({ approve: false }); const { e } = r; const b = mk(e, { name: 'Other Brand', url: 'other.com' }).data;
+  const dB = gen(e, b.id).data.find((x) => x.platform === 'facebook'); assert.ok(dB, 'brand B has a facebook draft');
+  assert.equal(setA(e, dB.id, 'approved').ok, true); e.ctx.publishTrigger();
+  assert.equal(posts(e).length, 0, 'nothing posted for B'); assert.equal(dState(e, dB.id).publishStatus, 'no_account');
+  assert.ok(e.fbCalls.every((c) => !String(c.url).includes('/' + PAGE + '/feed')), 'A\'s Page untouched');
+});
+t('publisher: a paused brand does not publish', () => {
+  const { e, a } = pubReady(); call(e, 'brands.save', { id: a.id, name: a.name, url: a.url, status: 'paused' });
+  e.ctx.publishTrigger(); assert.equal(posts(e).length, 0);
+});
+t('publisher: no account / not connected means it waits, then publishes after connecting', () => {
+  const { e, fb, acc } = pubReady({ check: false }); e.ctx.publishTrigger(); assert.equal(posts(e).length, 0); assert.equal(dState(e, fb.id).publishStatus, 'no_account');
+  call(e, 'accounts.check', { id: acc.id }); e.ctx.publishTrigger(); assert.equal(posts(e).length, 1); assert.equal(dState(e, fb.id).publishStatus, 'published');
+});
+t('publisher: Instagram and YouTube are marked "not available yet", never attempted', () => {
+  const { e, yt, ig } = pubReady({ approve: false }); setA(e, yt.id, 'approved'); setA(e, ig.id, 'approved'); e.ctx.publishTrigger();
+  assert.equal(posts(e).length, 0); assert.equal(dState(e, yt.id).publishStatus, 'unsupported'); assert.equal(dState(e, ig.id).publishStatus, 'unsupported');
+});
+t('publisher: crash safety - an unfinished attempt is never repeated', () => {
+  const { e, fb, acc, a } = pubReady();
+  appendLog(e, { draft_id: fb.id, account_id: acc.id, brand_id: a.id, status: 'started' });
+  e.ctx.publishTrigger(); assert.equal(posts(e).length, 0); assert.equal(dState(e, fb.id).publishStatus, 'uncertain');
+  e.advance(86400000 * 3); e.ctx.publishTrigger(); assert.equal(posts(e).length, 0, 'still not retried days later');
+});
+t('publisher: a "started" attempt older than 10 minutes becomes uncertain and notifies', () => {
+  const { e, fb, acc, a } = pubReady({ on: false }); appendLog(e, { draft_id: fb.id, account_id: acc.id, brand_id: a.id, status: 'started', started_at: new Date().toISOString() });
+  call(e, 'automation.set', { enabled: true }); e.advance(11 * 60000); e.ctx.publishTrigger();
+  assert.equal(dState(e, fb.id).publishStatus, 'uncertain'); assert.equal(posts(e).length, 0); assert.ok(call(e, 'notifications.list', {}).data.items.some((n) => n.kind === 'attention'));
+});
+t('publisher: network cut during posting -> uncertain, never retried automatically', () => {
+  const { e, fb } = pubReady(); e.setFb((c) => { throw new Error('timeout'); });
+  e.ctx.publishTrigger(); assert.equal(dState(e, fb.id).publishStatus, 'uncertain'); assert.equal(posts(e).length, 1);
+  e.setFb(fbOk); e.advance(3600000); e.ctx.publishTrigger(); e.ctx.publishTrigger(); assert.equal(posts(e).length, 1, 'no second post');
+  assert.equal(call(e, 'publish.now', { id: fb.id }).error.code, 'invalid');
+});
+t('publisher: server error (5xx) or reply without a post id -> uncertain', () => {
+  let r = pubReady(); r.e.setFb((c) => ({ code: 503, body: 'oops' })); r.e.ctx.publishTrigger(); assert.equal(dState(r.e, r.fb.id).publishStatus, 'uncertain');
+  r = pubReady(); r.e.setFb((c) => ({ code: 200, body: {} })); r.e.ctx.publishTrigger(); assert.equal(dState(r.e, r.fb.id).publishStatus, 'uncertain');
+});
+t('publisher: resolving an uncertain post - "it was posted" never posts again', () => {
+  const { e, fb } = pubReady(); e.setFb(() => { throw new Error('x'); }); e.ctx.publishTrigger(); e.setFb(fbOk);
+  const r = call(e, 'publish.resolve', { id: fb.id, outcome: 'posted' }); assert.equal(r.data.publishStatus, 'published'); e.ctx.publishTrigger(); assert.equal(posts(e).length, 1);
+});
+t('publisher: resolving an uncertain post - "it was not posted" lets it go out once', () => {
+  const { e, fb } = pubReady(); e.setFb(() => { throw new Error('x'); }); e.ctx.publishTrigger(); e.setFb(fbOk);
+  assert.equal(call(e, 'publish.resolve', { id: fb.id, outcome: 'maybe' }).error.code, 'invalid');
+  call(e, 'publish.resolve', { id: fb.id, outcome: 'not_posted' }); e.ctx.publishTrigger(); e.ctx.publishTrigger();
+  assert.equal(posts(e).length, 2); assert.equal(dState(e, fb.id).publishStatus, 'published');
+  assert.equal(call(e, 'publish.resolve', { id: fb.id, outcome: 'posted' }).error.code, 'invalid');
+});
+t('publisher: rate limit -> retried later with a wait, at most 3 tries, then failed', () => {
+  const { e, fb } = pubReady(); e.setFb(() => ({ code: 400, body: { error: { code: 4, message: 'Too many calls' } } }));
+  e.ctx.publishTrigger(); let d = dState(e, fb.id); assert.equal(d.publishStatus, 'retry'); assert.ok(d.nextAttemptAt);
+  e.ctx.publishTrigger(); assert.equal(posts(e).length, 1, 'waits for next_attempt_at');
+  e.advance(16 * 60000); e.ctx.publishTrigger(); assert.equal(posts(e).length, 2);
+  e.advance(31 * 60000); e.ctx.publishTrigger(); assert.equal(posts(e).length, 3); d = dState(e, fb.id); assert.equal(d.publishStatus, 'failed');
+  e.advance(86400000); e.ctx.publishTrigger(); assert.equal(posts(e).length, 3, 'no more automatic tries');
+  e.setFb(fbOk); assert.equal(call(e, 'publish.now', { id: fb.id }).data.publishStatus, 'published'); assert.equal(posts(e).length, 4);
+});
+t('publisher: expired token -> failed, account needs reconnecting, owner notified, no retry', () => {
+  const { e, fb, acc } = pubReady(); e.setFb(() => ({ code: 400, body: { error: { code: 190, message: 'Session expired' } } }));
+  e.ctx.publishTrigger(); e.advance(3600000); e.ctx.publishTrigger(); assert.equal(posts(e).length, 1);
+  assert.equal(dState(e, fb.id).publishStatus, 'failed'); assert.equal(call(e, 'accounts.list', {}).data[0].status, 'needs_reconnect');
+  assert.ok(call(e, 'notifications.list', {}).data.items.some((n) => n.kind === 'failed'));
+});
+t('publisher: permission error -> failed with Facebook\'s reason, no retry', () => {
+  const { e, fb } = pubReady(); e.setFb(() => ({ code: 403, body: { error: { code: 200, message: 'Permissions error' } } }));
+  e.ctx.publishTrigger(); e.ctx.publishTrigger(); assert.equal(posts(e).length, 1); const d = dState(e, fb.id); assert.equal(d.publishStatus, 'failed'); assert.equal(d.publishError, 'Permissions error');
+});
+t('publisher: more than a day late -> "missed", not published automatically; Publish now still works', () => {
+  const { e, fb } = pubReady({ on: false }); e.advance(2 * 86400000); call(e, 'automation.set', { enabled: true });
+  e.ctx.publishTrigger(); assert.equal(posts(e).length, 0); assert.equal(dState(e, fb.id).publishStatus, 'missed');
+  assert.equal(call(e, 'publish.now', { id: fb.id }).data.publishStatus, 'published'); assert.equal(posts(e).length, 1);
+});
+t('publisher: Publish now needs an approved post and respects the safety checks', () => {
+  const { e, fb, ig } = pubReady({ on: false, when: new Date(Date.now() + 86400000).toISOString() });
+  assert.equal(call(e, 'publish.now', { id: ig.id }).error.code, 'invalid');
+  assert.equal(call(e, 'publish.now', { id: fb.id }).data.publishStatus, 'published'); assert.equal(posts(e).length, 1, 'works even while automation is off and before the schedule');
+  assert.equal(call(e, 'publish.now', { id: fb.id }).error.code, 'invalid'); assert.equal(posts(e).length, 1);
+});
+t('publisher: a published post cannot be edited, un-approved, re-approved or double-published', () => {
+  const { e, fb } = pubReady(); e.ctx.publishTrigger();
+  assert.equal(call(e, 'drafts.update', { id: fb.id, caption: 'x', title: '', hashtags: [] }).error.code, 'invalid');
+  assert.equal(setA(e, fb.id, 'pending').error.code, 'invalid'); assert.equal(setA(e, fb.id, 'approved').error.code, 'invalid');
+  e.ctx.publishTrigger(); assert.equal(posts(e).length, 1);
+});
+t('publisher: if the log says published but the draft row was not updated, it is repaired, not re-posted', () => {
+  const { e, fb, acc, a } = pubReady(); appendLog(e, { draft_id: fb.id, account_id: acc.id, brand_id: a.id, status: 'published', post_url: 'https://www.facebook.com/9_9', finished_at: new Date().toISOString() });
+  e.ctx.publishTrigger(); assert.equal(posts(e).length, 0); assert.equal(dState(e, fb.id).publishStatus, 'published');
+});
+t('publisher: a failing email does not break publishing', () => {
+  const { e, fb } = pubReady(); e.ctx.MailApp.sendEmail = () => { throw new Error('mail down'); };
+  e.ctx.publishTrigger(); assert.equal(dState(e, fb.id).publishStatus, 'published');
+});
+t('publisher: busy lock skips the run quietly', () => {
+  const { e } = pubReady(); e.setLock(true); e.ctx.publishTrigger(); assert.equal(posts(e).length, 0);
+});
+t('publisher: deleting an account removes its token; deleting a brand removes its accounts and tokens', () => {
+  const { e, a, acc } = pubReady({ approve: false }); assert.ok(e.props[acc.tokenName]);
+  call(e, 'brands.delete', { id: a.id }); assert.equal(e.props[acc.tokenName], undefined); assert.equal(call(e, 'accounts.list', {}).data.length, 0);
+  const r2 = pubReady({ approve: false }); call(r2.e, 'accounts.delete', { id: r2.acc.id }); assert.equal(r2.e.props[r2.acc.tokenName], undefined);
+});
+t('publisher: never more than the per-run limit in one run', () => {
+  const { e, fb, a } = pubReady({ approve: false });
+  for (let i = 0; i < 11; i++) { const r = mkApprovedFb(e, a.id, i); }
+  e.ctx.publishTrigger(); assert.equal(posts(e).length, 8); e.ctx.publishTrigger(); assert.equal(posts(e).length, 11);
+});
+
+function appendLog(e, o) {
+  const h = e.sheets.publish_log.rows[0]; const row = h.map((k) => (o[k] !== undefined ? o[k] : k === 'id' ? 'log_t' + Math.random() : k === 'started_at' ? new Date().toISOString() : ''));
+  e.sheets.publish_log.rows.push(row);
+}
+function mkApprovedFb(e, brandId, i) {
+  const h = e.sheets.drafts.rows[0]; const id = 'draft_bulk' + i; const now = new Date().toISOString();
+  const o = { id, request_id: 'req_bulk', brand_id: brandId, topic: 't', platform: 'facebook', title: '', caption: 'Bulk post ' + i, hashtags: '', status: 'ready', approval_status: 'approved', created_at: now, updated_at: now, decided_at: now };
+  o.approved_hash = e.ctx.contentHash_(o);
+  e.sheets.drafts.rows.push(h.map((k) => (o[k] === undefined ? '' : o[k])));
+}
+
 
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
