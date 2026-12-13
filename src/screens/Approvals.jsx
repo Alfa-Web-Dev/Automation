@@ -6,6 +6,7 @@ import { PLATFORMS } from '../data/platforms.js';
 import { draftProblem, checkSchedule, reviewHints } from '../data/approvalRules.js';
 import PostPreview from '../components/PostPreview.jsx';
 import DraftEditor from '../components/DraftEditor.jsx';
+import MediaPicker from '../components/MediaPicker.jsx';
 
 const SEGMENTS = [
   { id: 'pending', label: 'Pending' },
@@ -107,7 +108,8 @@ function ReviewCard({ draft: d, brand, onChanged }) {
   const [problem, setProblem] = useState('');
   const [busy, setBusy] = useState(false);
   const lim = PLATFORMS[d.platform];
-  const blocking = draftProblem(d);
+  const needsMedia = cloudEnabled() && !!lim.media;
+  const blocking = draftProblem(d) || (needsMedia && !d.itemId && d.approval === 'pending' ? `This post needs a ${lim.media}.` : '');
   const hints = reviewHints(d);
 
   async function decide(decision, extra = {}) {
@@ -162,9 +164,13 @@ function ReviewCard({ draft: d, brand, onChanged }) {
 
       {panel !== 'edit' && <PostPreview draft={d} brand={brand} />}
 
+      {needsMedia && panel !== 'edit' && d.approval !== 'rejected' && !['published', 'publishing', 'uncertain'].includes(d.publishStatus) && (
+        <MediaPicker draft={d} onChanged={onChanged} />
+      )}
+
       {panel !== 'edit' && d.approval === 'pending' && (blocking || hints.length > 0) && (
         <ul className="hints">
-          {blocking && <li className="stop">{blocking} Edit the draft before approving.</li>}
+          {blocking && <li className="stop">{blocking} {draftProblem(d) ? 'Edit the draft before approving.' : 'Choose it above before approving.'}</li>}
           {hints.map((h) => (<li key={h}>{h}</li>))}
         </ul>
       )}

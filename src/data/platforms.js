@@ -1,6 +1,6 @@
 // Limits mirror the backend, which enforces them again. Shown to the user while editing.
 export const PLATFORMS = {
-  youtube: { label: 'YouTube', title: 100, caption: 5000, hashtags: 15, captionLabel: 'Description' },
+  youtube: { label: 'YouTube', title: 100, caption: 5000, hashtags: 15, captionLabel: 'Description', media: 'video' },
   instagram: { label: 'Instagram', title: 0, caption: 2200, hashtags: 30, captionLabel: 'Caption' },
   facebook: { label: 'Facebook', title: 0, caption: 5000, hashtags: 10, captionLabel: 'Post text' },
 };

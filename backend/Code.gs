@@ -20,10 +20,13 @@ const CONFIG = {
   AI_DAILY_LIMIT: 40, // keep this BELOW the daily limit that Google AI Studio shows for your model
   // Publishing settings. Access tokens are NOT here: they go in Script properties (see the setup guide).
   META_API_VERSION: 'v25.0', // Facebook Graph API version; can be overridden by the script property META_API_VERSION
+  YOUTUBE_PRIVACY: 'public', // 'public', 'unlisted' or 'private'. Use 'private' for your very first test upload.
+  YOUTUBE_CATEGORY: '22', // 22 = People and Blogs
+  YOUTUBE_MADE_FOR_KIDS: false, // YouTube requires you to declare this for every video
   EMAIL_NOTIFICATIONS: true, // email ALLOWED_EMAIL when a post is published or needs attention (free, 100 mails/day)
 };
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const LIMITS = { name: 60, description: 500, logo: 45000 }; // a Sheets cell holds at most 50,000 characters
 const SCAN_BUDGET_MS = 240000; // stop scanning after 4 minutes; Apps Script stops at 6
 
@@ -219,6 +222,8 @@ function route_(action, p, email) {
       return withLock_(function () { return markNotificationsRead_(); });
     case 'drafts.list':
       return listDrafts_(p);
+    case 'drafts.setMedia':
+      return withLock_(function () { return setMedia_(p); });
     case 'drafts.update':
       return withLock_(function () { return updateDraft_(p); });
     case 'drafts.delete':
@@ -719,7 +724,7 @@ function deleteDraft_(p) {
 // publishes only drafts that are approved AND whose content still matches approved_hash (see publishDue_).
 
 function contentHash_(d) {
-  const text = [d.platform, d.title, d.caption, d.hashtags].join('\u0001');
+  const text = [d.platform, d.title, d.caption, d.hashtags, d.item_id || ''].join('\u0001');
   return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text));
 }
 
@@ -756,6 +761,8 @@ function setApproval_(p) {
     if (brand.status === 'paused') throw err_('invalid', 'This brand is paused. Set it to active before approving posts.');
     const problem = draftProblem_(d);
     if (problem) throw err_('invalid', problem + ' Edit the draft first.');
+    const mediaIssue = mediaProblem_(d);
+    if (mediaIssue) throw err_('invalid', mediaIssue);
     if (p.scheduledFor) {
       const t = new Date(p.scheduledFor);
       if (isNaN(t.getTime())) throw err_('invalid', 'The publish time is not valid.');
@@ -792,8 +799,19 @@ const CONNECTORS = {
     publish: function (account, d) { return facebookPublish_(account, d); },
     check: function (account) { return facebookCheck_(account); },
   },
-  // instagram and youtube need image/video files; they are added in a later phase.
+  youtube: {
+    label: 'YouTube channel',
+    idHint: 'the channel ID (starts with UC)',
+    validId: function (id) { return /^UC[A-Za-z0-9_-]{22}$/.test(id); },
+    publish: function (account, d) { return youtubePublish_(account, d); },
+    check: function (account) { return youtubeCheck_(account); },
+  },
+  // instagram needs a public image/video address; it is added in a later phase.
 };
+
+// Platforms whose posts need a file from the brand's Drive library.
+const MEDIA_KINDS = { youtube: 'video' };
+const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 
 function assertNotPublished_(d) {
   if (LOCKED_STATES.indexOf(d.publish_status) !== -1) {
@@ -943,6 +961,183 @@ function facebookPublish_(a, d) {
   return { ok: true, postId: id, url: 'https://www.facebook.com/' + id };
 }
 
+/* --- media (the file a post needs) --- */
+
+function mediaProblem_(d) {
+  const kind = MEDIA_KINDS[d.platform];
+  if (!kind) return '';
+  const item = d.item_id ? readAll_('content_items').filter(function (r) { return r.id === d.item_id; })[0] : null;
+  if (!item) return 'Choose a ' + kind + ' from this brand\'s library for this post.';
+  if (item.brand_id !== d.brand_id) return 'The ' + kind + ' belongs to a different brand.';
+  if (item.kind !== kind) return 'This post needs a ' + kind + ' file.';
+  if ((Number(item.size_bytes) || 0) > MAX_VIDEO_BYTES) return 'The video is larger than ' + Math.round(MAX_VIDEO_BYTES / 1048576) + ' MB, which is the limit for automatic uploads.';
+  if (!(Number(item.size_bytes) > 0)) return 'The video file looks empty.';
+  return '';
+}
+
+// Attach (or change) the library file of a post. The post must be approved again afterwards.
+function setMedia_(p) {
+  const d = readAll_('drafts').filter(function (r) { return r.id === p.id; })[0];
+  if (!d) throw err_('not_found', 'That draft no longer exists.');
+  if (d.status !== 'ready') throw err_('invalid', 'Only finished drafts can be changed.');
+  assertNotPublished_(d);
+  if (!MEDIA_KINDS[d.platform]) throw err_('invalid', 'This platform does not use a media file yet.');
+  const item = readAll_('content_items').filter(function (r) { return r.id === p.itemId; })[0];
+  if (!item) throw err_('not_found', 'That file no longer exists.');
+  if (item.brand_id !== d.brand_id) throw err_('invalid', 'That file belongs to a different brand.');
+  d.item_id = item.id;
+  const issue = mediaProblem_(d);
+  if (issue) throw err_('invalid', issue);
+  d.approval_status = 'pending'; // a different file means the post must be approved again
+  d.decided_at = '';
+  d.review_note = '';
+  d.scheduled_for = '';
+  d.approved_hash = '';
+  resetPublish_(d);
+  d.updated_at = new Date().toISOString();
+  updateRow_('drafts', d);
+  return publicDraft_(d);
+}
+
+/* --- YouTube connector (official YouTube Data API, resumable upload) --- */
+// Needs a Google Cloud OAuth client (script properties YT_CLIENT_ID and YT_CLIENT_SECRET) and one
+// refresh token PER CHANNEL (the account's TOKEN_ property). The video is read from the brand's Drive
+// folder in chunks, so nothing is stored anywhere else.
+
+const YT_CHUNK = 8 * 1024 * 1024; // must be a multiple of 256 KB
+
+function youtubeAccessToken_(a) {
+  const props = PropertiesService.getScriptProperties();
+  const cid = props.getProperty('YT_CLIENT_ID');
+  const secret = props.getProperty('YT_CLIENT_SECRET');
+  const refresh = tokenFor_(a);
+  if (!cid || !secret) return { ok: false, kind: 'missing_token', sure: true, message: 'Add the script properties YT_CLIENT_ID and YT_CLIENT_SECRET.' };
+  if (!refresh) return { ok: false, kind: 'missing_token', sure: true, message: 'No access token yet. Add the script property ' + tokenName_(a) + '.' };
+  let resp;
+  try {
+    resp = UrlFetchApp.fetch('https://oauth2.googleapis.com/token', {
+      method: 'post', muteHttpExceptions: true,
+      payload: { client_id: cid, client_secret: secret, refresh_token: refresh, grant_type: 'refresh_token' },
+    });
+  } catch (e) {
+    return { ok: false, kind: 'transient', sure: true, message: 'Could not reach Google to sign in to YouTube.' };
+  }
+  let body = {};
+  try { body = JSON.parse(resp.getContentText()); } catch (e) { body = {}; }
+  if (resp.getResponseCode() === 200 && body.access_token) return { ok: true, token: String(body.access_token) };
+  const code = resp.getResponseCode();
+  if (code >= 500) return { ok: false, kind: 'transient', sure: true, message: 'Google sign-in is temporarily unavailable.' };
+  return { ok: false, kind: 'token', sure: true, message: 'Google rejected the saved YouTube sign-in (' + cleanText_(body.error || 'error ' + code, 60) + '). Create a new token for this channel.' };
+}
+
+function youtubeError_(resp, sureWhenServer) {
+  const status = resp.getResponseCode();
+  let e = {};
+  try { e = (JSON.parse(resp.getContentText()) || {}).error || {}; } catch (x) { e = {}; }
+  const reason = e.errors && e.errors[0] && e.errors[0].reason ? String(e.errors[0].reason) : '';
+  const msg = cleanText_((e.message || 'YouTube answered with HTTP ' + status + '.') + (reason ? ' (' + reason + ')' : ''), 300);
+  if (status >= 500) return { ok: false, kind: 'server', sure: !!sureWhenServer, message: msg };
+  if (status === 401) return { ok: false, kind: 'token', sure: true, message: msg };
+  if (status === 429 || ['quotaExceeded', 'uploadLimitExceeded', 'rateLimitExceeded', 'dailyLimitExceeded'].indexOf(reason) !== -1) return { ok: false, kind: 'rate', sure: true, message: msg };
+  if (status === 403) return { ok: false, kind: 'permission', sure: true, message: msg };
+  return { ok: false, kind: 'rejected', sure: true, message: msg };
+}
+
+function youtubeCheck_(a) {
+  const t = youtubeAccessToken_(a);
+  if (!t.ok) return t;
+  let resp;
+  try {
+    resp = UrlFetchApp.fetch('https://www.googleapis.com/youtube/v3/channels?part=id,snippet&mine=true', { method: 'get', headers: { Authorization: 'Bearer ' + t.token }, muteHttpExceptions: true });
+  } catch (e) {
+    return { ok: false, kind: 'network', sure: true, message: 'Could not reach YouTube.' };
+  }
+  if (resp.getResponseCode() !== 200) return youtubeError_(resp, true);
+  let body = {};
+  try { body = JSON.parse(resp.getContentText()); } catch (e) { body = {}; }
+  const ch = (body.items || []).filter(function (c) { return String(c.id) === String(a.external_id); })[0];
+  if (!ch) return { ok: false, kind: 'rejected', message: 'The Google account behind this token does not own the channel ' + a.external_id + '.' };
+  return { ok: true, name: cleanText_(ch.snippet && ch.snippet.title, 80) };
+}
+
+function youtubePublish_(a, d) {
+  const item = readAll_('content_items').filter(function (r) { return r.id === d.item_id; })[0];
+  let file;
+  try { file = DriveApp.getFileById(item.drive_file_id); } catch (e) { return { ok: false, kind: 'rejected', sure: true, message: 'Could not open the video in Google Drive. Was it moved or deleted?' }; }
+  const size = file.getSize();
+  const mime = file.getMimeType();
+  if (!(size > 0) || size > MAX_VIDEO_BYTES) return { ok: false, kind: 'rejected', sure: true, message: 'The video size is not acceptable for automatic upload.' };
+  const t = youtubeAccessToken_(a);
+  if (!t.ok) return t;
+
+  const tags = String(d.hashtags || '').split(/\s+/).filter(Boolean).map(function (x) { return x.replace(/^#/, ''); });
+  const keywords = [];
+  let used = 0;
+  tags.forEach(function (x) { if (used + x.length + 1 <= 400) { keywords.push(x); used += x.length + 1; } });
+  const strip = function (x) { return String(x).replace(/[<>]/g, ''); };
+  const meta = {
+    snippet: { title: strip(d.title).slice(0, 100), description: strip(d.caption + (tags.length ? '\n\n' + tags.map(function (x) { return '#' + x; }).join(' ') : '')), tags: keywords, categoryId: CONFIG.YOUTUBE_CATEGORY },
+    status: { privacyStatus: CONFIG.YOUTUBE_PRIVACY, selfDeclaredMadeForKids: CONFIG.YOUTUBE_MADE_FOR_KIDS },
+  };
+  // 1. open an upload session (nothing exists on YouTube yet, so any failure here is safe to retry)
+  let start;
+  try {
+    start = UrlFetchApp.fetch('https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status', {
+      method: 'post', muteHttpExceptions: true, contentType: 'application/json; charset=UTF-8', payload: JSON.stringify(meta),
+      headers: { Authorization: 'Bearer ' + t.token, 'X-Upload-Content-Length': String(size), 'X-Upload-Content-Type': mime },
+    });
+  } catch (e) {
+    return { ok: false, kind: 'transient', sure: true, message: 'Could not reach YouTube to start the upload.' };
+  }
+  if (start.getResponseCode() !== 200) return youtubeError_(start, true);
+  const headers = start.getAllHeaders ? start.getAllHeaders() : start.getHeaders();
+  const session = headers.Location || headers.location;
+  if (!session) return { ok: false, kind: 'transient', sure: true, message: 'YouTube did not open an upload session.' };
+
+  // 2. send the file in chunks. A video only exists once the LAST chunk is accepted, so a failure
+  //    before that is safe to retry; a failure on the last chunk is "unknown".
+  let offset = 0;
+  while (offset < size) {
+    const end = Math.min(offset + YT_CHUNK, size) - 1;
+    const last = end === size - 1;
+    let part;
+    try {
+      part = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + item.drive_file_id + '?alt=media', {
+        method: 'get', muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), Range: 'bytes=' + offset + '-' + end },
+      });
+    } catch (e) {
+      return { ok: false, kind: 'transient', sure: true, message: 'Could not read the video from Google Drive.' };
+    }
+    if (part.getResponseCode() !== 200 && part.getResponseCode() !== 206) return { ok: false, kind: 'transient', sure: true, message: 'Google Drive did not return the video (HTTP ' + part.getResponseCode() + ').' };
+    let resp;
+    try {
+      resp = UrlFetchApp.fetch(session, {
+        method: 'put', muteHttpExceptions: true, contentType: mime, payload: part.getContent(),
+        headers: { 'Content-Range': 'bytes ' + offset + '-' + end + '/' + size },
+      });
+    } catch (e) {
+      return { ok: false, kind: 'transient', sure: !last, message: last ? 'The connection dropped while finishing the upload.' : 'The connection dropped during the upload.' };
+    }
+    const code = resp.getResponseCode();
+    if (!last) {
+      if (code !== 308) return youtubeError_(resp, true);
+      const h = resp.getAllHeaders ? resp.getAllHeaders() : resp.getHeaders();
+      const range = h.Range || h.range;
+      const upto = range ? parseInt(String(range).split('-')[1], 10) : end;
+      offset = isNaN(upto) ? end + 1 : upto + 1;
+      continue;
+    }
+    if (code === 200 || code === 201) {
+      let body = {};
+      try { body = JSON.parse(resp.getContentText()); } catch (e) { body = {}; }
+      if (!body.id) return { ok: false, kind: 'server', sure: false, message: 'YouTube did not confirm the video.' };
+      return { ok: true, postId: String(body.id), url: 'https://www.youtube.com/watch?v=' + body.id };
+    }
+    return youtubeError_(resp, false);
+  }
+  return { ok: false, kind: 'server', sure: false, message: 'The upload ended without a confirmation from YouTube.' };
+}
+
 /* --- notifications --- */
 
 function notify_(kind, title, body, brandId, draftId) {
@@ -1050,9 +1245,14 @@ function publishDue_() {
       new Date(dueTime_(d)).getTime() <= now && (!d.next_attempt_at || new Date(d.next_attempt_at).getTime() <= now);
   }).sort(function (a, b) { return new Date(dueTime_(a)) - new Date(dueTime_(b)); });
   let attempted = 0;
+  let uploaded = false; // only one video upload per run: uploads are slow and a run has 6 minutes
   for (let i = 0; i < due.length; i++) {
     if (attempted >= PUBLISH.PER_RUN || Date.now() - start > PUBLISH.BUDGET_MS) break;
-    if (processDraft_(due[i], false)) attempted++;
+    if (MEDIA_KINDS[due[i].platform] && uploaded) continue;
+    if (processDraft_(due[i], false)) {
+      attempted++;
+      if (MEDIA_KINDS[due[i].platform]) uploaded = true;
+    }
   }
   return { ran: true, attempted: attempted };
 }
@@ -1075,6 +1275,12 @@ function processDraft_(d, manual) {
   if (!manual && Date.now() - new Date(dueTime_(d)).getTime() > PUBLISH.GRACE_MS) {
     setPublish_(d, 'missed', 'This post was more than a day late, so it was not published automatically. Use Publish now if you still want it.');
     notify_('attention', 'Post missed', 'A ' + d.platform + ' post for ' + brand.name + ' was not published in time.', d.brand_id, d.id);
+    return false;
+  }
+  const mediaIssue = mediaProblem_(d);
+  if (mediaIssue) {
+    setPublish_(d, 'blocked', mediaIssue + ' Fix it, then approve the post again.');
+    notify_('attention', 'Post blocked', brand.name + ' (' + d.platform + '): ' + mediaIssue, d.brand_id, d.id);
     return false;
   }
   const account = readAll_('accounts').filter(function (a) { return a.brand_id === d.brand_id && a.platform === d.platform; })[0];
@@ -1128,7 +1334,7 @@ function processDraft_(d, manual) {
   }
   log.status = 'failed';
   updateRow_('publish_log', log);
-  if (res.kind === 'rate' && attempts < PUBLISH.MAX_ATTEMPTS) {
+  if ((res.kind === 'rate' || res.kind === 'transient') && attempts < PUBLISH.MAX_ATTEMPTS) {
     setPublish_(d, 'retry', res.message, { next_attempt_at: new Date(Date.now() + attempts * 15 * 60000).toISOString() });
     return true;
   }

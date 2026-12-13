@@ -4,7 +4,11 @@ import {
   checkAccount, getAutomation, listAccounts, removeAccount, saveAccount, setAutomation,
 } from '../data/publishRepo.js';
 
-const GUIDE = 'https://github.com/Alfa-Web-Dev/Automation/blob/main/docs/phase-6-facebook-setup.md';
+const BASE = 'https://github.com/Alfa-Web-Dev/Automation/blob/main/docs/';
+const KINDS = [
+  { platform: 'facebook', label: 'Facebook Page', idLabel: 'Page ID', placeholder: 'For example 123456789012345', what: "this brand's Facebook Page", guide: BASE + 'phase-6-facebook-setup.md' },
+  { platform: 'youtube', label: 'YouTube channel', idLabel: 'Channel ID', placeholder: 'Starts with UC', what: "this brand's YouTube channel", guide: BASE + 'phase-6b-youtube-setup.md' },
+];
 const when = (iso) => (iso ? new Date(iso).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : 'never');
 
 export default function Accounts({ brands, brandId }) {
@@ -47,10 +51,12 @@ export default function Accounts({ brands, brandId }) {
       {shown.map((b) => (
         <section className="group" key={b.id}>
           <div className="group-head"><div className="title">{b.name}</div></div>
-          <FacebookRow brand={b} account={(accounts || []).find((a) => a.brandId === b.id && a.platform === 'facebook')} loaded={!!accounts} onChanged={load} />
+          {KINDS.map((k) => (
+            <AccountRow key={k.platform} kind={k} brand={b} account={(accounts || []).find((a) => a.brandId === b.id && a.platform === k.platform)} loaded={!!accounts} onChanged={load} />
+          ))}
           <div className="card soon">
-            <div className="row"><span className="title">Instagram and YouTube</span><span className="chip">Next</span></div>
-            <div className="meta">These need an image or video for every post, so they come after the media step. Their drafts can still be approved.</div>
+            <div className="row"><span className="title">Instagram</span><span className="chip">Next</span></div>
+            <div className="meta">Instagram needs a public address for every image or video, so it comes later. Its drafts can still be approved.</div>
           </div>
         </section>
       ))}
@@ -102,7 +108,7 @@ function AutomationCard({ auto, onChange }) {
   );
 }
 
-function FacebookRow({ brand, account, loaded, onChanged }) {
+function AccountRow({ kind, brand, account, loaded, onChanged }) {
   const [pageId, setPageId] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
@@ -126,21 +132,21 @@ function FacebookRow({ brand, account, loaded, onChanged }) {
   return (
     <div className="card">
       <div className="row">
-        <span className="title">Facebook Page</span>
+        <span className="title">{kind.label}</span>
         {account && <span className={'chip ' + tone}>{text}</span>}
       </div>
 
       {!account && loaded && (
         <>
-          <div className="meta">Enter the numeric ID of this brand's Facebook Page. <a href={GUIDE} target="_blank" rel="noreferrer">Step-by-step guide</a></div>
-          <label className="field"><span>Page ID</span><input inputMode="numeric" value={pageId} onChange={(e) => setPageId(e.target.value.trim())} placeholder="For example 123456789012345" /></label>
-          <button className="btn small" disabled={busy || !pageId} onClick={() => run(async () => { await saveAccount({ brandId: brand.id, platform: 'facebook', externalId: pageId }); setPageId(''); })}>Add Page</button>
+          <div className="meta">Enter the ID of {kind.what}. <a href={kind.guide} target="_blank" rel="noreferrer">Step-by-step guide</a></div>
+          <label className="field"><span>{kind.idLabel}</span><input value={pageId} onChange={(e) => setPageId(e.target.value.trim())} placeholder={kind.placeholder} /></label>
+          <button className="btn small" disabled={busy || !pageId} onClick={() => run(async () => { await saveAccount({ brandId: brand.id, platform: kind.platform, externalId: pageId }); setPageId(''); })}>Add {kind.label}</button>
         </>
       )}
 
       {account && (
         <>
-          <div className="meta">{account.displayName || 'Page'} (ID {account.externalId}). Last check: {when(account.lastCheckedAt)}.</div>
+          <div className="meta">{account.displayName || kind.label} (ID {account.externalId}). Last check: {when(account.lastCheckedAt)}.</div>
           {!account.hasToken && (
             <div className="meta warn-text">
               The access token is missing. In Apps Script, open Project Settings, add the script property <code>{account.tokenName}</code> and paste the token as its value.
@@ -150,7 +156,7 @@ function FacebookRow({ brand, account, loaded, onChanged }) {
           {account.lastError && <div className="meta bad-text">{account.lastError}</div>}
           <div className="actions inline">
             <button className="btn secondary small" disabled={busy} onClick={() => run(() => checkAccount(account.id))}>Check connection</button>
-            <button className="btn danger small" disabled={busy} onClick={() => { if (window.confirm('Remove this Page from ' + brand.name + '? Its saved token is deleted too.')) run(() => removeAccount(account.id)); }}>Remove</button>
+            <button className="btn danger small" disabled={busy} onClick={() => { if (window.confirm('Remove this account from ' + brand.name + '? Its saved token is deleted too.')) run(() => removeAccount(account.id)); }}>Remove</button>
           </div>
         </>
       )}

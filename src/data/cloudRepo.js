@@ -30,6 +30,7 @@ export const cloudPublish = {
   automation: () => callApi('automation.get'),
   setAutomation: (enabled) => callApi('automation.set', { enabled }),
   publishNow: (id) => callApi('publish.now', { id }),
+  setMedia: (id, itemId) => callApi('drafts.setMedia', { id, itemId }),
   resolve: (id, outcome) => callApi('publish.resolve', { id, outcome }),
   notifications: () => callApi('notifications.list'),
   markRead: () => callApi('notifications.read'),

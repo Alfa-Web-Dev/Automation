@@ -11,6 +11,7 @@ export const checkAccount = (id) => cloudPublish.checkAccount(id);
 export const getAutomation = () => cloudPublish.automation();
 export const setAutomation = (enabled) => cloudPublish.setAutomation(enabled);
 export const publishNow = (id) => cloudPublish.publishNow(id);
+export const setMedia = (id, itemId) => cloudPublish.setMedia(id, itemId);
 export const resolveUncertain = (id, outcome) => cloudPublish.resolve(id, outcome);
 export const listNotifications = () => cloudPublish.notifications();
 export const markNotificationsRead = () => cloudPublish.markRead();

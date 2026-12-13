@@ -43,6 +43,17 @@ function makeEnv(opts = {}) {
   const geminiCalls = []; let geminiHandler = () => ({ code: 500, body: '{}' });
   let nowOffsetMs = 0;
   const fbCalls = []; let fbHandler = () => ({ code: 200, body: { id: '1_2' } });
+  const extCalls = []; const ytState = { sessions: 0 };
+  const defaultExt = (c) => {
+    const u = String(c.url), o = c.o;
+    if (u.includes('oauth2.googleapis.com/token')) return { code: 200, body: { access_token: 'ya29.fake', expires_in: 3600 } };
+    if (u.includes('/youtube/v3/channels')) return { code: 200, body: { items: [{ id: 'UC' + 'a'.repeat(22), snippet: { title: 'Tools Hub Channel' } }] } };
+    if (u.includes('upload/youtube/v3/videos')) { ytState.sessions++; return { code: 200, body: '', headers: { Location: 'https://upload.example/session' + ytState.sessions } }; }
+    if (u.includes('/drive/v3/files/')) { const m = /bytes=(\d+)-(\d+)/.exec(o.headers.Range); const n = Number(m[2]) - Number(m[1]) + 1; return { code: 206, body: '', bytes: new Uint8Array(n) }; }
+    if (u.startsWith('https://upload.example/')) { const m = /bytes (\d+)-(\d+)\/(\d+)/.exec(o.headers['Content-Range']); return Number(m[2]) === Number(m[3]) - 1 ? { code: 201, body: { id: 'vid_abc' } } : { code: 308, body: '', headers: { Range: 'bytes=0-' + m[2] } }; }
+    return { code: 404, body: {} };
+  };
+  let extHandler = defaultExt;
   const mails = []; let mailQuota = 100;
   const RealDate = Date;
   class FakeDate extends RealDate {
@@ -57,12 +68,12 @@ function makeEnv(opts = {}) {
     DriveApp: {
       createFolder: (n) => mkFolder(n),
       getFolderById: (id) => { if (!folders[id]) throw new Error('no folder'); return folders[id]; },
-      getFileById: (id) => files[id],
+      getFileById: (id) => { if (!files[id]) throw new Error('File not found'); return files[id]; },
     },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null, setProperty: (k, v) => { props[k] = v; }, deleteProperty: (k) => { delete props[k]; } }) },
     CacheService: { getScriptCache: () => ({ get: (k) => cache[k] || null, put: (k, v) => { cache[k] = v; } }) },
     LockService: { getScriptLock: () => ({ tryLock: () => !lockBusy, releaseLock() {} }) },
-    ScriptApp: { getProjectTriggers: () => triggers, newTrigger: (fn) => ({ timeBased: () => ({ everyMinutes: () => ({ create: () => triggers.push({ getHandlerFunction: () => fn }) }) }) }) },
+    ScriptApp: { getOAuthToken: () => 'drive-oauth-token', getProjectTriggers: () => triggers, newTrigger: (fn) => ({ timeBased: () => ({ everyMinutes: () => ({ create: () => triggers.push({ getHandlerFunction: () => fn }) }) }) }) },
     Utilities: {
       DigestAlgorithm: { SHA_256: 'sha256' },
       computeDigest: (a, s) => [...require('crypto').createHash('sha256').update(s).digest()],
@@ -81,6 +92,10 @@ function makeEnv(opts = {}) {
         let r; try { r = fbHandler(call); } catch (e) { throw e; }
         return { getResponseCode: () => r.code, getContentText: () => (typeof r.body === 'string' ? r.body : JSON.stringify(r.body)) };
       }
+      if (/oauth2\.googleapis\.com\/token(?!info)|googleapis\.com\/(youtube|upload|drive)|upload\.example/.test(String(url))) {
+        const call = { url, o }; extCalls.push(call); const r = extHandler(call);
+        return { getResponseCode: () => r.code, getContentText: () => (typeof r.body === 'string' ? r.body : JSON.stringify(r.body)), getHeaders: () => r.headers || {}, getAllHeaders: () => r.headers || {}, getContent: () => r.bytes || [] };
+      }
       fetchCalls++; return { getResponseCode: () => (tokenInfo ? 200 : 400), getContentText: () => JSON.stringify(tokenInfo || {}) }; } },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ text: s, setMimeType() { return this; } }) },
   };
@@ -88,7 +103,7 @@ function makeEnv(opts = {}) {
   vm.runInContext(code.replace('PASTE_YOUR_CLIENT_ID_HERE', 'client-123').replace('PASTE_YOUR_EMAIL_HERE', 'Owner@Example.com').replace('AI_DAILY_LIMIT: 40', 'AI_DAILY_LIMIT: ' + (opts.dailyLimit ?? 40)), ctx);
   const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(body) } }).text);
   const goodToken = () => { tokenInfo = { aud: 'client-123', email: 'owner@example.com', email_verified: 'true', exp: String(Math.floor(Date.now() / 1000) + 3000) }; };
-  return { fbCalls, mails, setFb: (fn) => { fbHandler = fn; }, advance: (ms) => { nowOffsetMs += ms; }, geminiCalls, setGemini: (fn) => { geminiHandler = fn; }, ctx, post, sheets, folders, files, addFile, props, setToken: (t) => { tokenInfo = t; }, goodToken, setLock: (b) => { lockBusy = b; }, fetchCount: () => fetchCalls, triggers };
+  return { defaultExt, extCalls, ytState, setExt: (fn) => { extHandler = fn || defaultExt; }, fbCalls, mails, setFb: (fn) => { fbHandler = fn; }, advance: (ms) => { nowOffsetMs += ms; }, geminiCalls, setGemini: (fn) => { geminiHandler = fn; }, ctx, post, sheets, folders, files, addFile, props, setToken: (t) => { tokenInfo = t; }, goodToken, setLock: (b) => { lockBusy = b; }, fetchCount: () => fetchCalls, triggers };
 }
 
 

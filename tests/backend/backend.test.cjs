@@ -269,7 +269,13 @@ t('nothing in the AI flow can publish or approve', () => {
 // ---------- approval center ----------
 const setA = (e, id, decision, extra) => call(e, 'approvals.set', Object.assign({ id, decision }, extra));
 const hourLater = () => new Date(Date.now() + 3600000).toISOString();
-const readyDrafts = () => { const e = ai(); const a = mk(e, {}).data; const d = gen(e, a.id).data; return { e, a, d, yt: d.find((x) => x.platform === 'youtube'), ig: d.find((x) => x.platform === 'instagram'), fb: d.find((x) => x.platform === 'facebook') }; };
+const addVideo = (e, brandId, o = {}) => {
+  const f = e.addFile(Object.values(e.folders)[0].id, 'clip.mp4', 'video/mp4', o.size || 3 * 1048576);
+  const h = e.sheets.content_items.rows[0]; const now = new Date().toISOString();
+  const rec = { id: 'item_' + f.id, brand_id: brandId, drive_file_id: f.id, name: 'clip.mp4', mime_type: o.mime || 'video/mp4', kind: o.kind || 'video', size_bytes: o.size || 3 * 1048576, process_status: 'new', created_at: now, updated_at: now };
+  e.sheets.content_items.rows.push(h.map((k) => (rec[k] === undefined ? '' : rec[k]))); return rec;
+};
+const readyDrafts = () => { const e = ai(); const a = mk(e, {}).data; const d = gen(e, a.id).data; const v = addVideo(e, a.id); const yt0 = d.find((x) => x.platform === 'youtube'); call(e, 'drafts.setMedia', { id: yt0.id, itemId: v.id }); const yt = call(e, 'drafts.list', {}).data.find((x) => x.id === yt0.id); return { e, a, d, yt, ig: d.find((x) => x.platform === 'instagram'), fb: d.find((x) => x.platform === 'facebook'), video: v }; };
 const rowOf = (e, id) => { const r = e.sheets.drafts.rows.find((x) => x[0] === id); const h = e.sheets.drafts.rows[0]; const o = {}; h.forEach((k, i) => { o[k] = r[i]; }); return o; };
 
 t('new drafts start pending, with no decision, schedule or approval lock', () => {
@@ -357,6 +363,7 @@ t('publisher: new routes need a valid sign-in', () => {
 t('publisher: accounts - only supported platforms, valid id, one per brand and platform', () => {
   const { e, a } = readyDrafts();
   assert.match(call(e, 'accounts.save', { brandId: a.id, platform: 'instagram', externalId: PAGE }).error.message, /not available yet/);
+  assert.match(call(e, 'accounts.save', { brandId: a.id, platform: 'youtube', externalId: PAGE }).error.message, /channel ID/);
   assert.match(call(e, 'accounts.save', { brandId: a.id, platform: 'facebook', externalId: 'abc' }).error.message, /digits/);
   assert.equal(call(e, 'accounts.save', { brandId: 'nope', platform: 'facebook', externalId: PAGE }).error.code, 'not_found');
   assert.equal(call(e, 'accounts.save', { brandId: a.id, platform: 'facebook', externalId: PAGE }).ok, true);
@@ -441,9 +448,9 @@ t('publisher: no account / not connected means it waits, then publishes after co
   const { e, fb, acc } = pubReady({ check: false }); e.ctx.publishTrigger(); assert.equal(posts(e).length, 0); assert.equal(dState(e, fb.id).publishStatus, 'no_account');
   call(e, 'accounts.check', { id: acc.id }); e.ctx.publishTrigger(); assert.equal(posts(e).length, 1); assert.equal(dState(e, fb.id).publishStatus, 'published');
 });
-t('publisher: Instagram and YouTube are marked "not available yet", never attempted', () => {
-  const { e, yt, ig } = pubReady({ approve: false }); setA(e, yt.id, 'approved'); setA(e, ig.id, 'approved'); e.ctx.publishTrigger();
-  assert.equal(posts(e).length, 0); assert.equal(dState(e, yt.id).publishStatus, 'unsupported'); assert.equal(dState(e, ig.id).publishStatus, 'unsupported');
+t('publisher: Instagram is marked "not available yet", never attempted', () => {
+  const { e, ig } = pubReady({ approve: false }); setA(e, ig.id, 'approved'); e.ctx.publishTrigger();
+  assert.equal(posts(e).length, 0); assert.equal(dState(e, ig.id).publishStatus, 'unsupported');
 });
 t('publisher: crash safety - an unfinished attempt is never repeated', () => {
   const { e, fb, acc, a } = pubReady();
@@ -545,6 +552,109 @@ function mkApprovedFb(e, brandId, i) {
   o.approved_hash = e.ctx.contentHash_(o);
   e.sheets.drafts.rows.push(h.map((k) => (o[k] === undefined ? '' : o[k])));
 }
+
+
+
+// ---------- YouTube ----------
+const CHANNEL = 'UC' + 'a'.repeat(22), RTOKEN = '1//refresh-token-secret', CSECRET = 'client-secret-value';
+const ytReady = (opts = {}) => {
+  const r = readyDrafts(); const { e, a, yt } = r;
+  e.props.YT_CLIENT_ID = 'yt-client'; e.props.YT_CLIENT_SECRET = CSECRET;
+  const acc = call(e, 'accounts.save', { brandId: a.id, platform: 'youtube', externalId: CHANNEL }).data;
+  e.props[acc.tokenName] = RTOKEN;
+  if (opts.check !== false) call(e, 'accounts.check', { id: acc.id });
+  if (opts.approve !== false) { const x = setA(e, yt.id, 'approved'); assert.equal(x.ok, true, JSON.stringify(x)); }
+  call(e, 'automation.set', { enabled: true });
+  return Object.assign(r, { acc });
+};
+const puts = (e) => e.extCalls.filter((c) => c.o.method === 'put');
+const sessions = (e) => e.extCalls.filter((c) => String(c.url).includes('upload/youtube/v3/videos'));
+
+t('youtube: a video post cannot be approved without a valid video of its own brand', () => {
+  const { e, a, d, video } = readyDrafts(); const yt = d.find((x) => x.platform === 'youtube');
+  const fresh = call(e, 'ai.generate', { brandId: a.id, topic: 'Another' }).data.find((x) => x.platform === 'youtube');
+  assert.match(setA(e, fresh.id, 'approved').error.message, /Choose a video/);
+  const b = mk(e, { name: 'Other', url: 'other.com' }).data; const foreign = addVideo(e, b.id);
+  assert.match(call(e, 'drafts.setMedia', { id: fresh.id, itemId: foreign.id }).error.message, /different brand/);
+  const img = addVideo(e, a.id, { kind: 'image', mime: 'image/png' }); assert.match(call(e, 'drafts.setMedia', { id: fresh.id, itemId: img.id }).error.message, /video file/);
+  const big = addVideo(e, a.id, { size: 101 * 1048576 }); assert.match(call(e, 'drafts.setMedia', { id: fresh.id, itemId: big.id }).error.message, /larger than/);
+  assert.equal(call(e, 'drafts.setMedia', { id: fresh.id, itemId: 'nope' }).error.code, 'not_found');
+  assert.equal(call(e, 'drafts.setMedia', { id: yt.id, itemId: video.id }).ok, true);
+});
+t('youtube: media can only be set on platforms that use it, and resets approval', () => {
+  const { e, fb, yt, video } = readyDrafts(); assert.match(call(e, 'drafts.setMedia', { id: fb.id, itemId: video.id }).error.message, /does not use/);
+  setA(e, yt.id, 'approved'); const v2 = addVideo(e, readyBrand(e)); const r = call(e, 'drafts.setMedia', { id: yt.id, itemId: v2.id });
+  assert.equal(r.data.approval, 'pending'); assert.equal(rowOf(e, yt.id).approved_hash, '');
+});
+function readyBrand(e) { return call(e, 'brands.list', {}).data[0].id; }
+t('youtube: swapping the video after approval is caught (the file is part of the approval lock)', () => {
+  const { e, yt, a } = ytReady(); const v2 = addVideo(e, a.id); const i = e.sheets.drafts.rows.findIndex((x) => x[0] === yt.id); e.sheets.drafts.rows[i][e.sheets.drafts.rows[0].indexOf('item_id')] = v2.id;
+  e.ctx.publishTrigger(); assert.equal(sessions(e).length, 0); assert.equal(dState(e, yt.id).publishStatus, 'blocked');
+});
+t('youtube: check connection verifies the channel; wrong channel or missing secrets are reported', () => {
+  const r = readyDrafts(); const { e, a } = r;
+  const acc = call(e, 'accounts.save', { brandId: a.id, platform: 'youtube', externalId: CHANNEL }).data;
+  let x = call(e, 'accounts.check', { id: acc.id }).data; assert.equal(x.status, 'needs_reconnect'); assert.match(x.lastError, /YT_CLIENT_ID/);
+  e.props.YT_CLIENT_ID = 'c'; e.props.YT_CLIENT_SECRET = CSECRET; x = call(e, 'accounts.check', { id: acc.id }).data; assert.match(x.lastError, /TOKEN_ACCT_/);
+  e.props[acc.tokenName] = RTOKEN; x = call(e, 'accounts.check', { id: acc.id }).data; assert.equal(x.status, 'connected'); assert.equal(x.displayName, 'Tools Hub Channel');
+  e.setExt((c) => (String(c.url).includes('/youtube/v3/channels') ? { code: 200, body: { items: [{ id: 'UC' + 'b'.repeat(22), snippet: { title: 'x' } }] } } : { code: 200, body: { access_token: 't' } }));
+  x = call(e, 'accounts.check', { id: acc.id }).data; assert.match(x.lastError, /does not own the channel/);
+});
+t('youtube: approved video is uploaded once, from the brand\'s own Drive file, with the approved text', () => {
+  const { e, yt } = ytReady(); e.ctx.publishTrigger(); e.ctx.publishTrigger();
+  assert.equal(sessions(e).length, 1); const start = sessions(e)[0]; const meta = JSON.parse(start.o.payload);
+  assert.equal(meta.snippet.title, yt.title); assert.ok(meta.snippet.description.includes(yt.caption)); assert.equal(meta.status.privacyStatus, 'public'); assert.equal(meta.status.selfDeclaredMadeForKids, false);
+  assert.equal(start.o.headers['X-Upload-Content-Length'], String(3 * 1048576)); assert.equal(start.o.headers.Authorization, 'Bearer ya29.fake');
+  const d = dState(e, yt.id); assert.equal(d.publishStatus, 'published'); assert.equal(d.postUrl, 'https://www.youtube.com/watch?v=vid_abc');
+  assert.equal(puts(e).length, 1); assert.equal(puts(e)[0].o.headers['Content-Range'], 'bytes 0-' + (3 * 1048576 - 1) + '/' + 3 * 1048576);
+  assert.equal(e.extCalls.find((c) => String(c.url).includes('/drive/v3/files/')).o.headers.Authorization, 'Bearer drive-oauth-token');
+});
+t('youtube: secrets never reach the sheet, the app, notifications or URLs', () => {
+  const { e, yt } = ytReady(); e.ctx.publishTrigger();
+  const dump = JSON.stringify(e.sheets) + JSON.stringify(call(e, 'accounts.list', {}).data) + JSON.stringify(call(e, 'drafts.list', {}).data) + JSON.stringify(call(e, 'notifications.list', {}).data) + JSON.stringify(e.mails);
+  [RTOKEN, CSECRET, 'ya29.fake'].forEach((x) => assert.ok(!dump.includes(x), x));
+  e.extCalls.forEach((c) => [RTOKEN, CSECRET, 'ya29.fake'].forEach((x) => assert.ok(!String(c.url).includes(x))));
+});
+t('youtube: a big video is sent in 8 MB chunks, contiguous, finishing with the last one', () => {
+  const { e, a, yt } = ytReady({ approve: false }); const v = addVideo(e, a.id, { size: 20 * 1048576 }); call(e, 'drafts.setMedia', { id: yt.id, itemId: v.id }); setA(e, yt.id, 'approved');
+  e.ctx.publishTrigger(); const ranges = puts(e).map((c) => c.o.headers['Content-Range']); const T = 20 * 1048576, C = 8 * 1048576;
+  assert.deepEqual(ranges, ['bytes 0-' + (C - 1) + '/' + T, 'bytes ' + C + '-' + (2 * C - 1) + '/' + T, 'bytes ' + 2 * C + '-' + (T - 1) + '/' + T]);
+  assert.equal(dState(e, yt.id).publishStatus, 'published');
+});
+t('youtube: failing before the LAST chunk is safe to retry (no video can exist yet)', () => {
+  const { e, a, yt } = ytReady({ approve: false }); const v = addVideo(e, a.id, { size: 20 * 1048576 }); call(e, 'drafts.setMedia', { id: yt.id, itemId: v.id }); setA(e, yt.id, 'approved');
+  let n = 0; const base = e.extCalls; e.setExt((c) => { const u = String(c.url); if (c.o.method === 'put' && ++n === 2) throw new Error('dropped'); return e.defaultExt(c); });
+  e.ctx.publishTrigger(); let d = dState(e, yt.id); assert.equal(d.publishStatus, 'retry'); assert.equal(e.sheets.publish_log.rows[1][5], 'failed');
+  e.setExt(null); e.advance(16 * 60000); e.ctx.publishTrigger(); assert.equal(dState(e, yt.id).publishStatus, 'published'); assert.equal(sessions(e).length, 2);
+});
+t('youtube: an unclear result on the LAST chunk becomes "uncertain" and is never repeated', () => {
+  const { e, yt } = ytReady(); e.setExt((c) => { if (c.o.method === 'put') throw new Error('dropped'); return e.defaultExt(c); });
+  e.ctx.publishTrigger(); assert.equal(dState(e, yt.id).publishStatus, 'uncertain'); e.setExt(null); e.advance(86400000); e.ctx.publishTrigger(); e.ctx.publishTrigger();
+  assert.equal(sessions(e).length, 1, 'no second upload');
+  let r = ytReady(); r.e.setExt((c) => (c.o.method === 'put' ? { code: 503, body: 'x' } : r.e.defaultExt(c))); r.e.ctx.publishTrigger(); assert.equal(dState(r.e, r.yt.id).publishStatus, 'uncertain');
+});
+t('youtube: daily upload limit -> retried later; bad refresh token -> failed + needs reconnecting', () => {
+  let r = ytReady(); r.e.setExt((c) => (String(c.url).includes('upload/youtube') ? { code: 403, body: { error: { message: 'limit', errors: [{ reason: 'uploadLimitExceeded' }] } } } : r.e.defaultExt(c)));
+  r.e.ctx.publishTrigger(); const d = dState(r.e, r.yt.id); assert.equal(d.publishStatus, 'retry'); assert.ok(d.nextAttemptAt);
+  r = ytReady(); r.e.setExt((c) => (String(c.url).includes('oauth2') ? { code: 400, body: { error: 'invalid_grant' } } : r.e.defaultExt(c)));
+  r.e.ctx.publishTrigger(); assert.equal(dState(r.e, r.yt.id).publishStatus, 'failed'); assert.match(dState(r.e, r.yt.id).publishError, /invalid_grant/); assert.equal(call(r.e, 'accounts.list', {}).data[0].status, 'needs_reconnect'); assert.equal(sessions(r.e).length, 0);
+});
+t('youtube: a video deleted from Drive fails clearly without uploading', () => {
+  const { e, yt, video } = ytReady(); delete e.files[video.drive_file_id]; e.ctx.publishTrigger();
+  assert.equal(sessions(e).length, 0); assert.match(dState(e, yt.id).publishError, /Google Drive/); assert.equal(dState(e, yt.id).publishStatus, 'failed');
+});
+t('youtube: only one video upload per run; the next one goes in the next run', () => {
+  const { e, a, yt } = ytReady(); const v = addVideo(e, a.id);
+  const h = e.sheets.drafts.rows[0]; const now = new Date().toISOString(); const o = { id: 'draft_y2', request_id: 'req_y2', brand_id: a.id, item_id: v.id, topic: 't', platform: 'youtube', title: 'Second video', caption: 'Second caption text', hashtags: '', status: 'ready', approval_status: 'approved', created_at: now, updated_at: now, decided_at: now };
+  o.approved_hash = e.ctx.contentHash_(o); e.sheets.drafts.rows.push(h.map((k) => (o[k] === undefined ? '' : o[k])));
+  e.ctx.publishTrigger(); assert.equal(sessions(e).length, 1); e.ctx.publishTrigger(); assert.equal(sessions(e).length, 2);
+});
+t('youtube: its own brand\'s channel is used; another brand without a channel never borrows it', () => {
+  const { e, a } = ytReady(); const b = mk(e, { name: 'Other', url: 'other.com' }).data; const v = addVideo(e, b.id);
+  const h = e.sheets.drafts.rows[0]; const now = new Date().toISOString(); const o = { id: 'draft_b', request_id: 'req_b', brand_id: b.id, item_id: v.id, topic: 't', platform: 'youtube', title: 'B video', caption: 'B caption text', hashtags: '', status: 'ready', approval_status: 'approved', created_at: now, updated_at: now, decided_at: now };
+  o.approved_hash = e.ctx.contentHash_(o); e.sheets.drafts.rows.push(h.map((k) => (o[k] === undefined ? '' : o[k])));
+  e.ctx.publishTrigger(); e.ctx.publishTrigger(); assert.equal(dState(e, 'draft_b').publishStatus, 'no_account'); assert.equal(sessions(e).length, 1);
+});
 
 
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
