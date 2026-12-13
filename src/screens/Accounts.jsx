@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { cloudEnabled } from '../auth.js';
 import {
-  checkAccount, getAutomation, listAccounts, removeAccount, saveAccount, setAutomation,
+  checkAccount, getAutomation, listAccounts, removeAccount, saveAccount, setAutoDraft, setAutomation,
 } from '../data/publishRepo.js';
 
 const BASE = 'https://github.com/Alfa-Web-Dev/Automation/blob/main/docs/';
@@ -47,6 +47,7 @@ export default function Accounts({ brands, brandId }) {
       <p className="sub">Each brand posts only to its own accounts.</p>
       {error && <div className="error-box">{error} <button className="linkbtn" onClick={load}>Try again</button></div>}
       <AutomationCard auto={auto} onChange={setAuto} />
+      <AutoDraftCard auto={auto} onChange={setAuto} />
       {shown.length === 0 && <div className="card">Add a brand first (Brands tab).</div>}
       {shown.map((b) => (
         <section className="group" key={b.id}>
@@ -61,6 +62,37 @@ export default function Accounts({ brands, brandId }) {
         </section>
       ))}
     </>
+  );
+}
+
+function AutoDraftCard({ auto, onChange }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState('');
+  if (!auto) return null;
+  async function toggle() {
+    setBusy(true);
+    setProblem('');
+    try {
+      onChange(await setAutoDraft(!auto.autoDraft));
+    } catch (e) {
+      setProblem(e.message);
+    }
+    setBusy(false);
+  }
+  return (
+    <div className="card" data-testid="autodraft-card" style={{ marginTop: 12 }}>
+      <div className="row">
+        <span className="title">Auto-prepare drafts</span>
+        <span className={'chip ' + (auto.autoDraft ? 'approved' : 'pending')}>{auto.autoDraft ? 'ON' : 'OFF'}</span>
+      </div>
+      <div className="meta">
+        {auto.autoDraft
+          ? 'New files in a brand\'s Drive folder get AI drafts for that brand\'s connected accounts. Drafts wait in Approvals. Nothing is approved or published without you.'
+          : 'Off. When on, every new file you drop into a brand folder gets drafts prepared automatically, using your free AI quota.'}
+      </div>
+      <button className="btn secondary" disabled={busy} onClick={toggle}>{auto.autoDraft ? 'Turn off' : 'Turn on'}</button>
+      {problem && <div className="error-box">{problem}</div>}
+    </div>
   );
 }
 

@@ -28,6 +28,7 @@ export const cloudPublish = {
   removeAccount: (id) => callApi('accounts.delete', { id }),
   checkAccount: (id) => callApi('accounts.check', { id }),
   automation: () => callApi('automation.get'),
+  setAutoDraft: (enabled) => callApi('autodraft.set', { enabled }),
   setAutomation: (enabled) => callApi('automation.set', { enabled }),
   publishNow: (id) => callApi('publish.now', { id }),
   setMedia: (id, itemId) => callApi('drafts.setMedia', { id, itemId }),

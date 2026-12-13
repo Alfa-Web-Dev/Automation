@@ -657,4 +657,63 @@ t('youtube: its own brand\'s channel is used; another brand without a channel ne
 });
 
 
+
+// ---------- automatic draft preparation ----------
+const adReady = (opts = {}) => {
+  const e = ai(opts.env); const a = mk(e, {}).data; e.setFb(fbOk);
+  if (opts.account !== false) { const acc = call(e, 'accounts.save', { brandId: a.id, platform: 'facebook', externalId: PAGE }).data; e.props[acc.tokenName] = TOKEN; call(e, 'accounts.check', { id: acc.id }); }
+  if (opts.on !== false) call(e, 'autodraft.set', { enabled: true });
+  return { e, a };
+};
+const itemRow = (e, id) => { const h = e.sheets.content_items.rows[0]; const r = e.sheets.content_items.rows.find((x) => x[0] === id); const o = {}; h.forEach((k, i) => { o[k] = r[i]; }); return o; };
+const allDrafts = (e) => call(e, 'drafts.list', {}).data;
+
+t('autodraft: OFF by default - new files are left alone and no AI call is made', () => {
+  const { e, a } = adReady({ on: false }); addVideo(e, a.id); assert.equal(call(e, 'automation.get', {}).data.autoDraft, false);
+  e.ctx.aiQueueTrigger(); assert.equal(allDrafts(e).length, 0); assert.equal(e.geminiCalls.length, 0);
+});
+t('autodraft: a new brand file gets drafts for the brand\'s connected platforms, all PENDING, once', () => {
+  const { e, a } = adReady(); const v = addVideo(e, a.id); e.sheets.content_items.rows[1][e.sheets.content_items.rows[0].indexOf('name')] = 'my_launch-video.mp4';
+  e.ctx.aiQueueTrigger(); e.ctx.aiQueueTrigger(); e.ctx.aiQueueTrigger();
+  const d = allDrafts(e); assert.deepEqual(d.map((x) => x.platform), ['facebook']); assert.equal(d[0].approval, 'pending'); assert.equal(d[0].itemId, v.id); assert.equal(d[0].topic, 'New content: my launch video');
+  assert.equal(d[0].status, 'ready'); assert.equal(itemRow(e, v.id).process_status, 'drafted'); assert.equal(e.geminiCalls.length, 1, 'one AI call');
+  assert.ok(call(e, 'notifications.list', {}).data.items.some((n) => n.kind === 'drafts'));
+  assert.ok(e.sheets.drafts.rows.slice(1).every((r) => r[e.sheets.drafts.rows[0].indexOf('approved_hash')] === ''));
+});
+t('autodraft: nothing connected -> no AI quota is spent and the file waits', () => {
+  const { e, a } = adReady({ account: false }); const v = addVideo(e, a.id); e.ctx.aiQueueTrigger();
+  assert.equal(e.geminiCalls.length, 0); assert.equal(itemRow(e, v.id).process_status, 'new');
+});
+t('autodraft: YouTube drafts only for video files; the video is attached already', () => {
+  const { e, a } = adReady(); e.props.YT_CLIENT_ID = 'c'; e.props.YT_CLIENT_SECRET = 's';
+  const acc = call(e, 'accounts.save', { brandId: a.id, platform: 'youtube', externalId: CHANNEL }).data; e.props[acc.tokenName] = RTOKEN; call(e, 'accounts.check', { id: acc.id });
+  const img = addVideo(e, a.id, { kind: 'image', mime: 'image/png' }); e.ctx.aiQueueTrigger();
+  assert.deepEqual(allDrafts(e).map((x) => x.platform), ['facebook']);
+  const vid = addVideo(e, a.id); e.ctx.aiQueueTrigger(); const yt = allDrafts(e).find((x) => x.platform === 'youtube'); assert.ok(yt); assert.equal(yt.itemId, vid.id);
+});
+t('autodraft: Inbox files, paused brands and "other" files are never processed', () => {
+  const { e, a } = adReady(); addVideo(e, 'unassigned'); addVideo(e, a.id, { kind: 'other', mime: 'application/zip' });
+  e.ctx.aiQueueTrigger(); assert.equal(allDrafts(e).length, 0);
+  addVideo(e, a.id); call(e, 'brands.save', { id: a.id, name: a.name, url: a.url, status: 'paused' }); e.ctx.aiQueueTrigger(); assert.equal(allDrafts(e).length, 0);
+});
+t('autodraft: respects the free AI quota and the per-run limit', () => {
+  const { e, a } = adReady({ env: { dailyLimit: 1 } }); addVideo(e, a.id); addVideo(e, a.id); e.ctx.aiQueueTrigger();
+  assert.equal(e.geminiCalls.length, 1, 'stops at the daily limit'); assert.equal(allDrafts(e).length, 1);
+  const r = adReady(); for (let i = 0; i < 5; i++) addVideo(r.e, r.a.id); r.e.ctx.aiQueueTrigger(); assert.equal(r.e.geminiCalls.length, 2, 'two files per run');
+});
+t('autodraft: without a Gemini key nothing happens; a failing AI call puts the file back', () => {
+  let r = adReady(); delete r.e.props.GEMINI_API_KEY; addVideo(r.e, r.a.id); r.e.ctx.aiQueueTrigger(); assert.equal(allDrafts(r.e).length, 0);
+  r = adReady(); const v = addVideo(r.e, r.a.id); r.e.setGemini(() => ({ code: 400, body: '{}' })); r.e.ctx.aiQueueTrigger();
+  assert.ok(allDrafts(r.e).every((x) => x.status !== 'ready' && x.approval === 'pending'));
+});
+t('autodraft: needs sign-in and can be switched off again', () => {
+  const { e } = adReady(); assert.equal(e.post({ action: 'autodraft.set', payload: { enabled: false } }).error.code, 'auth');
+  assert.equal(call(e, 'autodraft.set', { enabled: false }).data.autoDraft, false);
+});
+t('autodraft: the code path can never approve or publish', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, '../../backend/Code.gs'), 'utf8'); const i = src.indexOf('function autoDraft_('); const body = src.slice(i, src.indexOf('\n}\n', i));
+  assert.ok(!/approval_status\s*=\s*'approved'|approved_hash\s*=|publishDue_|processDraft_|UrlFetchApp/.test(body));
+});
+
+
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

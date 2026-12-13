@@ -105,7 +105,7 @@ export default function Library({ brands, brandId }) {
       {owned.map((i) => (
         <div className="card" key={i.id}>
           <div className="row"><span className="title grow">{i.name}</span><span className="chip">{i.kind}</span></div>
-          <div className="meta">{nameOf(i.brandId)} · {size(i.sizeBytes)} · {i.status === 'new' ? 'New' : i.status}</div>
+          <div className="meta">{nameOf(i.brandId)} · {size(i.sizeBytes)} · {{ new: 'New', drafted: 'Drafts prepared', needs_brand: 'Needs a brand' }[i.status] || i.status}</div>
           <a className="meta" href={i.url} target="_blank" rel="noopener noreferrer">Open in Drive</a>
         </div>
       ))}

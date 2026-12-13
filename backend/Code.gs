@@ -26,7 +26,7 @@ const CONFIG = {
   EMAIL_NOTIFICATIONS: true, // email ALLOWED_EMAIL when a post is published or needs attention (free, 100 mails/day)
 };
 
-const VERSION = '0.7.0';
+const VERSION = '0.8.0';
 const LIMITS = { name: 60, description: 500, logo: 45000 }; // a Sheets cell holds at most 50,000 characters
 const SCAN_BUDGET_MS = 240000; // stop scanning after 4 minutes; Apps Script stops at 6
 
@@ -118,6 +118,7 @@ function aiQueueTrigger() {
   if (!lock.tryLock(5000)) return;
   try {
     processAiQueue_();
+    autoDraft_();
   } finally {
     lock.releaseLock();
   }
@@ -210,6 +211,8 @@ function route_(action, p, email) {
       return withLock_(function () { return checkAccount_(p); });
     case 'automation.get':
       return automationState_();
+    case 'autodraft.set':
+      return withLock_(function () { return setAutoDraft_(p); });
     case 'automation.set':
       return withLock_(function () { return setAutomation_(p); });
     case 'publish.now':
@@ -1185,6 +1188,7 @@ function automationState_() {
   const drafts = readAll_('drafts');
   return {
     enabled: automationOn_(),
+    autoDraft: autoDraftOn_(),
     lastRun: props.getProperty('LAST_PUBLISH_RUN') || '',
     waiting: drafts.filter(function (d) { return d.approval_status === 'approved' && RETRY_STATES.indexOf(d.publish_status) !== -1; }).length,
     needsAttention: drafts.filter(function (d) { return ['failed', 'uncertain', 'missed', 'blocked'].indexOf(d.publish_status) !== -1; }).length,
@@ -1195,6 +1199,62 @@ function automationState_() {
 function setAutomation_(p) {
   PropertiesService.getScriptProperties().setProperty('AUTOMATION', p.enabled === true ? 'on' : 'off');
   return automationState_();
+}
+
+/* --- automatic draft preparation (detect content -> AI prepares -> Approval Center) --- */
+// New files in a BRAND folder get AI drafts for that brand's connected platforms. Drafts always start
+// "pending": this code can never approve or publish anything. Files in the Inbox are never touched.
+
+const AUTO_DRAFT_PER_RUN = 2;
+
+function autoDraftOn_() {
+  return PropertiesService.getScriptProperties().getProperty('AUTO_DRAFT') === 'on';
+}
+
+function setAutoDraft_(p) {
+  PropertiesService.getScriptProperties().setProperty('AUTO_DRAFT', p.enabled === true ? 'on' : 'off');
+  return automationState_();
+}
+
+function topicFromFile_(name) {
+  const base = String(name).replace(/\.[A-Za-z0-9]{1,5}$/, '').replace(/[_\-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return 'New content: ' + (base || 'untitled');
+}
+
+function autoDraft_() {
+  if (!autoDraftOn_()) return { prepared: 0 };
+  if (!PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY')) return { prepared: 0 };
+  const brands = readAll_('brands');
+  const accounts = readAll_('accounts');
+  const candidates = readAll_('content_items').filter(function (i) {
+    return i.process_status === 'new' && i.brand_id && i.brand_id !== 'unassigned' && ['video', 'image', 'text'].indexOf(i.kind) !== -1;
+  }).sort(function (a, b) { return a.created_at < b.created_at ? -1 : 1; });
+  let prepared = 0;
+  for (let i = 0; i < candidates.length && prepared < AUTO_DRAFT_PER_RUN; i++) {
+    if (!quotaState_().available) break;
+    const item = candidates[i];
+    const brand = brands.filter(function (b) { return b.id === item.brand_id; })[0];
+    if (!brand || brand.status === 'paused') continue;
+    const platforms = accounts.filter(function (a) {
+      return a.brand_id === brand.id && a.status === 'connected' && PLATFORMS[a.platform] && (!MEDIA_KINDS[a.platform] || MEDIA_KINDS[a.platform] === item.kind);
+    }).map(function (a) { return a.platform; });
+    if (!platforms.length) continue; // nothing connected that could use this file: leave it for later
+    item.process_status = 'drafted'; // marked first, so a crash can never make duplicates
+    item.note = 'Drafts prepared automatically.';
+    item.updated_at = new Date().toISOString();
+    updateRow_('content_items', item);
+    try {
+      generateDrafts_({ brandId: brand.id, topic: topicFromFile_(item.name), platforms: platforms, itemId: item.id });
+      prepared++;
+      notify_('drafts', 'New drafts to approve', brand.name + ': drafts for "' + item.name + '" are ready (' + platforms.join(', ') + '). Open Approvals.', brand.id, '');
+    } catch (e) {
+      item.process_status = 'new';
+      item.note = 'Could not prepare drafts: ' + String(e.userMessage || 'error');
+      updateRow_('content_items', item);
+      break;
+    }
+  }
+  return { prepared: prepared };
 }
 
 /* --- the publisher --- */

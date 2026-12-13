@@ -59,7 +59,7 @@ function Main() {
     dashboard: <Dashboard brands={brands} loaded={loaded} brandId={brandId} refresh={epoch} onAddBrand={() => setTab('brands')} />,
     brands: <Brands brands={brands} loaded={loaded} save={save} remove={remove} />,
     approvals: <Approvals brands={brands} brandId={brandId} />,
-    calendar: <Calendar brandId={brandId} />,
+    calendar: <Calendar brands={brands} brandId={brandId} />,
     more: <More brands={brands} brandId={brandId} reloadBrands={reload} />,
   };
 
