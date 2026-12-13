@@ -26,7 +26,7 @@ const CONFIG = {
   EMAIL_NOTIFICATIONS: true, // email ALLOWED_EMAIL when a post is published or needs attention (free, 100 mails/day)
 };
 
-const VERSION = '0.8.0';
+const VERSION = '0.9.0';
 const LIMITS = { name: 60, description: 500, logo: 45000 }; // a Sheets cell holds at most 50,000 characters
 const SCAN_BUDGET_MS = 240000; // stop scanning after 4 minutes; Apps Script stops at 6
 
@@ -37,6 +37,7 @@ const TABLES = {
   accounts: ['id', 'brand_id', 'platform', 'external_id', 'display_name', 'status', 'last_checked_at', 'last_error', 'created_at', 'updated_at'],
   publish_log: ['id', 'draft_id', 'account_id', 'brand_id', 'platform', 'status', 'post_id', 'post_url', 'error', 'started_at', 'finished_at'],
   notifications: ['id', 'kind', 'title', 'body', 'brand_id', 'draft_id', 'created_at', 'is_read'],
+  metrics: ['id', 'brand_id', 'platform', 'post_id', 'views', 'likes', 'comments', 'shares', 'fetched_at', 'error'],
   content_items: ['id', 'brand_id', 'drive_file_id', 'name', 'mime_type', 'kind', 'size_bytes', 'process_status', 'created_at', 'updated_at', 'note'],
 };
 
@@ -77,6 +78,11 @@ function setup() {
     return t.getHandlerFunction() === 'publishTrigger';
   });
   if (!hasPublishTrigger) ScriptApp.newTrigger('publishTrigger').timeBased().everyMinutes(5).create();
+
+  const hasMetricsTrigger = ScriptApp.getProjectTriggers().some(function (t) {
+    return t.getHandlerFunction() === 'analyticsTrigger';
+  });
+  if (!hasMetricsTrigger) ScriptApp.newTrigger('analyticsTrigger').timeBased().everyHours(6).create();
 
   Logger.log('Setup complete. Drive folder "BrandPilot" is ready. The file scan, AI queue and the (still switched OFF) publisher are scheduled.');
 }
@@ -129,6 +135,16 @@ function publishTrigger() {
   if (!lock.tryLock(5000)) return;
   try {
     publishDue_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function analyticsTrigger() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return;
+  try {
+    fetchMetrics_(false);
   } finally {
     lock.releaseLock();
   }
@@ -219,6 +235,10 @@ function route_(action, p, email) {
       return withLock_(function () { return publishNow_(p); });
     case 'publish.resolve':
       return withLock_(function () { return resolveUncertain_(p); });
+    case 'analytics.get':
+      return analyticsFor_(p);
+    case 'analytics.refresh':
+      return withLock_(function () { fetchMetrics_(true); return analyticsFor_(p); });
     case 'notifications.list':
       return listNotifications_();
     case 'notifications.read':
@@ -801,6 +821,7 @@ const CONNECTORS = {
     validId: function (id) { return /^\d{5,25}$/.test(id); },
     publish: function (account, d) { return facebookPublish_(account, d); },
     check: function (account) { return facebookCheck_(account); },
+    metrics: function (account, postId) { return facebookMetrics_(account, postId); },
   },
   youtube: {
     label: 'YouTube channel',
@@ -808,6 +829,7 @@ const CONNECTORS = {
     validId: function (id) { return /^UC[A-Za-z0-9_-]{22}$/.test(id); },
     publish: function (account, d) { return youtubePublish_(account, d); },
     check: function (account) { return youtubeCheck_(account); },
+    metrics: function (account, postId) { return youtubeMetrics_(account, postId); },
   },
   // instagram needs a public image/video address; it is added in a later phase.
 };
@@ -1139,6 +1161,100 @@ function youtubePublish_(a, d) {
     return youtubeError_(resp, false);
   }
   return { ok: false, kind: 'server', sure: false, message: 'The upload ended without a confirmation from YouTube.' };
+}
+
+/* --- analytics (official numbers only; anything a platform does not give is left empty = "unavailable") --- */
+
+const METRICS = { MAX_AGE_MS: 30 * 86400000, MIN_GAP_MS: 5 * 3600000, PER_RUN: 30 };
+
+function facebookMetrics_(a, postId) {
+  const r = graphRequest_('get', '/' + encodeURIComponent(postId) + '?fields=reactions.summary(true).limit(0),comments.summary(true).limit(0),shares', a, null);
+  if (!r.ok) return r;
+  const b = r.body || {};
+  const n = function (x) { return x === undefined || x === null ? '' : Number(x); };
+  return {
+    ok: true, views: '', // Facebook does not give a simple view count for a post through this call
+    likes: n(b.reactions && b.reactions.summary && b.reactions.summary.total_count),
+    comments: n(b.comments && b.comments.summary && b.comments.summary.total_count),
+    shares: b.shares && b.shares.count !== undefined ? Number(b.shares.count) : 0,
+  };
+}
+
+function youtubeMetrics_(a, postId) {
+  const t = youtubeAccessToken_(a);
+  if (!t.ok) return t;
+  let resp;
+  try {
+    resp = UrlFetchApp.fetch('https://www.googleapis.com/youtube/v3/videos?part=statistics&id=' + encodeURIComponent(postId), { method: 'get', headers: { Authorization: 'Bearer ' + t.token }, muteHttpExceptions: true });
+  } catch (e) {
+    return { ok: false, message: 'Could not reach YouTube.' };
+  }
+  if (resp.getResponseCode() !== 200) return youtubeError_(resp, true);
+  let body = {};
+  try { body = JSON.parse(resp.getContentText()); } catch (e) { body = {}; }
+  const st = body.items && body.items[0] && body.items[0].statistics;
+  if (!st) return { ok: false, message: 'YouTube has no statistics for this video yet.' };
+  const n = function (x) { return x === undefined ? '' : Number(x); }; // hidden counts stay empty
+  return { ok: true, views: n(st.viewCount), likes: n(st.likeCount), comments: n(st.commentCount), shares: '' };
+}
+
+function fetchMetrics_(force) {
+  const now = Date.now();
+  const drafts = readAll_('drafts').filter(function (d) {
+    return d.publish_status === 'published' && d.published_at && now - new Date(d.published_at).getTime() < METRICS.MAX_AGE_MS;
+  });
+  const existing = {};
+  readAll_('metrics').forEach(function (m) { existing[m.id] = m; });
+  const accounts = readAll_('accounts');
+  const logs = readAll_('publish_log');
+  let done = 0;
+  drafts.sort(function (a, b) {
+    const fa = existing[a.id] ? existing[a.id].fetched_at : '', fb = existing[b.id] ? existing[b.id].fetched_at : '';
+    return fa < fb ? -1 : fa > fb ? 1 : 0; // never-fetched first, then the stalest
+  });
+  for (let i = 0; i < drafts.length && done < METRICS.PER_RUN; i++) {
+    const d = drafts[i];
+    const old = existing[d.id];
+    if (old && !force && now - new Date(old.fetched_at).getTime() < METRICS.MIN_GAP_MS) continue;
+    if (old && force && now - new Date(old.fetched_at).getTime() < 60000) continue; // at most once a minute per post
+    const log = logs.filter(function (l) { return l.draft_id === d.id && l.status === 'published' && l.post_id; })[0];
+    const acc = accounts.filter(function (x) { return x.brand_id === d.brand_id && x.platform === d.platform; })[0];
+    const conn = CONNECTORS[d.platform];
+    if (!log || !acc || !conn || !conn.metrics) continue; // posts marked as published by hand have no id to look up
+    const r = conn.metrics(acc, log.post_id);
+    done++;
+    const row = old || { id: d.id, brand_id: d.brand_id, platform: d.platform, post_id: log.post_id, views: '', likes: '', comments: '', shares: '', fetched_at: '', error: '' };
+    row.fetched_at = new Date().toISOString();
+    if (r.ok) {
+      row.views = r.views; row.likes = r.likes; row.comments = r.comments; row.shares = r.shares; row.error = '';
+    } else {
+      row.error = cleanText_(r.message, 200);
+    }
+    if (old) updateRow_('metrics', row); else appendRows_('metrics', [row]);
+  }
+  return { fetched: done };
+}
+
+function analyticsFor_(p) {
+  const brandId = p && p.brandId && p.brandId !== 'all' ? String(p.brandId) : '';
+  const mById = {};
+  readAll_('metrics').forEach(function (m) { mById[m.id] = m; });
+  const num = function (v) { return v === '' || v === undefined ? null : Number(v); };
+  const posts = readAll_('drafts').filter(function (d) {
+    return d.publish_status === 'published' && (!brandId || d.brand_id === brandId);
+  }).sort(function (a, b) { return a.published_at < b.published_at ? 1 : -1; }).map(function (d) {
+    const m = mById[d.id];
+    return {
+      draftId: d.id, brandId: d.brand_id, platform: d.platform, topic: d.topic, postUrl: d.post_url, publishedAt: d.published_at,
+      views: m ? num(m.views) : null, likes: m ? num(m.likes) : null, comments: m ? num(m.comments) : null, shares: m ? num(m.shares) : null,
+      fetchedAt: m ? m.fetched_at : '', error: m ? m.error : '',
+    };
+  });
+  const sum = function (k) {
+    const vals = posts.map(function (x) { return x[k]; }).filter(function (v) { return v !== null; });
+    return vals.length ? vals.reduce(function (a, b) { return a + b; }, 0) : null; // null = no platform gave this number
+  };
+  return { posts: posts, totals: { posts: posts.length, views: sum('views'), likes: sum('likes'), comments: sum('comments'), shares: sum('shares') } };
 }
 
 /* --- notifications --- */

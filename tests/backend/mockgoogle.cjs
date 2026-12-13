@@ -73,7 +73,7 @@ function makeEnv(opts = {}) {
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null, setProperty: (k, v) => { props[k] = v; }, deleteProperty: (k) => { delete props[k]; } }) },
     CacheService: { getScriptCache: () => ({ get: (k) => cache[k] || null, put: (k, v) => { cache[k] = v; } }) },
     LockService: { getScriptLock: () => ({ tryLock: () => !lockBusy, releaseLock() {} }) },
-    ScriptApp: { getOAuthToken: () => 'drive-oauth-token', getProjectTriggers: () => triggers, newTrigger: (fn) => ({ timeBased: () => ({ everyMinutes: () => ({ create: () => triggers.push({ getHandlerFunction: () => fn }) }) }) }) },
+    ScriptApp: { getOAuthToken: () => 'drive-oauth-token', getProjectTriggers: () => triggers, newTrigger: (fn) => ({ timeBased: () => ({ everyMinutes: () => ({ create: () => triggers.push({ getHandlerFunction: () => fn }) }), everyHours: () => ({ create: () => triggers.push({ getHandlerFunction: () => fn }) }) }) }) },
     Utilities: {
       DigestAlgorithm: { SHA_256: 'sha256' },
       computeDigest: (a, s) => [...require('crypto').createHash('sha256').update(s).digest()],

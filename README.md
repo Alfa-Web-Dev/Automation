@@ -16,6 +16,8 @@ Planning document: see the BrandPilot architecture and roadmap doc shared in the
 Built so far: app shell (PWA), brand manager, Google sign-in + Sheets backend + Drive library, AI Content Studio
 (free quota controller), Approval Center, and Phase 6 automatic publishing (Facebook Pages first).
 
+Analytics (More > Analytics): official numbers for published posts, refreshed every 6 hours; numbers a platform does not give show as n/a.
+
 Full automatic chain (new Drive file -> drafts -> your approval -> publish): `docs/phase-7-autopilot.md`.
 
 YouTube video uploads (from each brand's Drive folder): `docs/phase-6b-youtube-setup.md`.

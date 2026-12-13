@@ -39,7 +39,7 @@ t('setup creates tables, folders and one of each trigger, and is safe to run twi
   const e = makeEnv(); e.ctx.setup(); e.ctx.setup();
   assert.ok(e.sheets.brands && e.sheets.content_items);
   assert.equal(e.sheets.brands.rows[0][0], 'id');
-  assert.deepEqual(e.triggers.map((t) => t.getHandlerFunction()).sort(), ['aiQueueTrigger', 'publishTrigger', 'scanTrigger']);
+  assert.deepEqual(e.triggers.map((t) => t.getHandlerFunction()).sort(), ['aiQueueTrigger', 'analyticsTrigger', 'publishTrigger', 'scanTrigger']);
   assert.equal(Object.values(e.folders).filter((f) => f.name === 'BrandPilot').length, 1);
 });
 
@@ -713,6 +713,50 @@ t('autodraft: needs sign-in and can be switched off again', () => {
 t('autodraft: the code path can never approve or publish', () => {
   const src = require('fs').readFileSync(require('path').join(__dirname, '../../backend/Code.gs'), 'utf8'); const i = src.indexOf('function autoDraft_('); const body = src.slice(i, src.indexOf('\n}\n', i));
   assert.ok(!/approval_status\s*=\s*'approved'|approved_hash\s*=|publishDue_|processDraft_|UrlFetchApp/.test(body));
+});
+
+
+
+// ---------- analytics ----------
+const fbStats = (c) => (String(c.url).includes('reactions') ? { code: 200, body: { reactions: { summary: { total_count: 7 } }, comments: { summary: { total_count: 2 } }, shares: { count: 1 } } } : fbOk(c));
+const metricRows = (e) => e.sheets.metrics.rows.slice(1);
+const getA = (e, p = {}) => call(e, 'analytics.get', p).data;
+
+t('analytics: needs sign-in; nothing is fetched for posts that are not published', () => {
+  const { e } = pubReady({ on: false }); assert.equal(e.post({ action: 'analytics.get', payload: {} }).error.code, 'auth');
+  e.ctx.analyticsTrigger(); assert.equal(e.fbCalls.filter((c) => String(c.url).includes('reactions')).length, 0); assert.equal(getA(e).posts.length, 0);
+});
+t('analytics: Facebook numbers are stored; a number the platform does not give stays "unavailable" (null), never 0', () => {
+  const { e, fb } = pubReady(); e.ctx.publishTrigger(); e.setFb(fbStats); e.ctx.analyticsTrigger();
+  const a = getA(e); assert.equal(a.posts.length, 1); const p = a.posts[0];
+  assert.equal(p.likes, 7); assert.equal(p.comments, 2); assert.equal(p.shares, 1); assert.strictEqual(p.views, null);
+  assert.equal(a.totals.likes, 7); assert.strictEqual(a.totals.views, null); assert.equal(a.totals.posts, 1);
+  assert.ok(e.fbCalls.at(-1).o.headers.Authorization.startsWith('Bearer ') && !String(e.fbCalls.at(-1).url).includes(TOKEN));
+});
+t('analytics: not refetched within 5 hours; refetched later; "refresh" respects a 1-minute gap', () => {
+  const { e } = pubReady(); e.ctx.publishTrigger(); e.setFb(fbStats); e.ctx.analyticsTrigger(); const n = () => e.fbCalls.filter((c) => String(c.url).includes('reactions')).length;
+  e.ctx.analyticsTrigger(); assert.equal(n(), 1); e.advance(6 * 3600000); e.ctx.analyticsTrigger(); assert.equal(n(), 2);
+  call(e, 'analytics.refresh', {}); assert.equal(n(), 2, 'too soon'); e.advance(2 * 60000); call(e, 'analytics.refresh', {}); assert.equal(n(), 3);
+});
+t('analytics: a failed fetch keeps the old numbers and records the reason', () => {
+  const { e } = pubReady(); e.ctx.publishTrigger(); e.setFb(fbStats); e.ctx.analyticsTrigger(); e.advance(6 * 3600000);
+  e.setFb(() => ({ code: 400, body: { error: { code: 190, message: 'expired ' + TOKEN } } })); e.ctx.analyticsTrigger();
+  const p = getA(e).posts[0]; assert.equal(p.likes, 7); assert.match(p.error, /expired/); assert.ok(!p.error.includes(TOKEN));
+});
+t('analytics: YouTube statistics (hidden like counts stay unavailable)', () => {
+  const { e, yt } = ytReady(); e.ctx.publishTrigger();
+  e.setExt((c) => (String(c.url).includes('part=statistics') ? { code: 200, body: { items: [{ statistics: { viewCount: '120', commentCount: '3' } }] } } : e.defaultExt(c)));
+  e.ctx.analyticsTrigger(); const p = getA(e).posts.find((x) => x.platform === 'youtube'); assert.equal(p.views, 120); assert.equal(p.comments, 3); assert.strictEqual(p.likes, null); assert.strictEqual(p.shares, null);
+  assert.ok(e.extCalls.some((c) => String(c.url).includes('id=vid_abc')));
+});
+t('analytics: posts marked published by hand, and posts older than 30 days, are skipped', () => {
+  const { e, fb } = pubReady(); e.setFb(() => { throw new Error('x'); }); e.ctx.publishTrigger(); e.setFb(fbStats);
+  call(e, 'publish.resolve', { id: fb.id, outcome: 'posted' }); e.ctx.analyticsTrigger(); assert.equal(metricRows(e).length, 0);
+  const r = pubReady(); r.e.ctx.publishTrigger(); r.e.advance(31 * 86400000); r.e.setFb(fbStats); r.e.ctx.analyticsTrigger(); assert.equal(metricRows(r.e).length, 0);
+});
+t('analytics: per-brand filter shows only that brand', () => {
+  const { e, a } = pubReady(); e.ctx.publishTrigger(); const b = mk(e, { name: 'Other', url: 'other.com' }).data;
+  assert.equal(getA(e, { brandId: a.id }).posts.length, 1); assert.equal(getA(e, { brandId: b.id }).posts.length, 0); assert.equal(getA(e, { brandId: 'all' }).posts.length, 1);
 });
 
 
